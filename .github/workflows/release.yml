@@ -1,0 +1,50 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "V*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run CI & hygiene verification
+        run: |
+          ./scripts/ci-check.sh
+          cargo test --locked --manifest-path engine/Cargo.toml
+
+      - name: Package ZIP, DMG, SHA256SUMS, and signed manifest
+        env:
+          BLUESKI_ADHOC: "1"
+          BLUESKI_UPDATE_PUBLIC_KEY: ${{ vars.BLUESKI_UPDATE_PUBLIC_KEY }}
+          BLUESKI_UPDATE_PRIVKEY: ${{ secrets.BLUESKI_UPDATE_PRIVKEY }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' app/Resources/Info.plist)"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            export BLUESKI_RELEASE_URL="https://github.com/${GITHUB_REPO}/releases/download/${GITHUB_REF_NAME}/Blueski-${VER}-Mac.zip"
+          fi
+          ./scripts/build-dmg.sh
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueski-macos-release
+          path: dist/*

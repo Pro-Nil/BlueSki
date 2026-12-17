@@ -1,0 +1,1363 @@
+import Foundation
+import CoreGraphics
+import Darwin
+
+enum CLILocator {
+    static func binary(for backend:Backend) -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let candidates:[String]
+        switch backend {
+        case .antigravity:
+            candidates = [home+"/.local/bin/agy","/opt/homebrew/bin/agy","/usr/local/bin/agy"]
+        case .claudeCode:
+            candidates = [home+"/.local/bin/claude","/opt/homebrew/bin/claude","/usr/local/bin/claude"]
+        case .codexCLI:
+            candidates = [
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+                "/Applications/Codex.app/Contents/Resources/codex",
+                home+"/.local/bin/codex","/opt/homebrew/bin/codex","/usr/local/bin/codex"
+            ]
+        default:
+            return nil
+        }
+        for path in candidates where fm.isExecutableFile(atPath:path) {return path}
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            let name = backend == .antigravity ? "agy" : (backend == .claudeCode ? "claude" : "codex")
+            for dir in envPath.split(separator:":") {
+                let p = String(dir)+"/"+name
+                if fm.isExecutableFile(atPath:p) {return p}
+            }
+        }
+        return nil
+    }
+
+    static func defaultModel(for backend:Backend) -> String {
+        switch backend {
+        case .antigravity:return "gemini-4-hydrogen-low"
+        case .claudeCode:return "sonnet"
+        case .codexCLI:return "gpt-6.2-sol"
+        case .gemini:return "gemini-2.5-flash"
+        case .openRouter:return "google/gemini-2.5-flash"
+        case .openAI:return "gpt-4.1-mini"
+        case .local,.apple:return ""
+        }
+    }
+
+    static func presetModels(for backend:Backend) -> [String] {
+        switch backend {
+        case .antigravity:
+            return ["gemini-4-hydrogen-low","gemini-4-neon-low","gemini-4-carbon-low","claude-sonnet-5-5-low","claude-opus-5-5-low"]
+        case .claudeCode:
+            return ["sonnet","haiku","opus","fable"]
+        case .codexCLI:
+            let cached = cachedCodexModels()
+            return cached.isEmpty ? ["gpt-6.2-sol","gpt-6.3-astra","gpt-6.1-terra"] : cached
+        case .gemini:
+            return ["gemini-live-duplex-1","gemini-live-1","gemini-4-live","gemini-2.5-flash-live","gemini-2.5-flash","gemini-2.5-pro","gemini-2.0-flash-live-001"]
+        case .openRouter:
+            return ["google/gemini-2.5-flash","google/gemini-3.8-live","anthropic/claude-sonnet-4","openai/gpt-4.1-mini"]
+        case .openAI:
+            return ["gpt-4.1-mini","gpt-4.1","gpt-4o-mini"]
+        case .local,.apple:
+            return []
+        }
+    }
+
+    static func cachedCodexModels() -> [String] {
+        let path = NSHomeDirectory()+"/.codex/models_cache.json"
+        guard let data = try? Data(contentsOf:URL(fileURLWithPath:path)),
+              let obj = try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+              let list = obj["models"] as? [[String:Any]] else {return []}
+        return list.compactMap{$0["slug"] as? String ?? $0["id"] as? String}.filter{!$0.contains("auto-review")}
+    }
+
+    static func statusSummary(for backend:Backend) -> String {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        switch backend {
+        case .antigravity:
+            guard binary(for:.antigravity) != nil else {return "Antigravity CLI (agy) not found."}
+            return "Persistent Antigravity ACP server (warm session, inline Set-of-Mark vision, streaming actions — zero API key)."
+        case .claudeCode:
+            guard binary(for:.claudeCode) != nil else {return "Claude Code CLI (claude) not found."}
+            return "Uses your Claude Code subscription (warm stream-json + inline screenshots). Run 'claude auth login' in Terminal if not yet signed in."
+        case .codexCLI:
+            guard binary(for:.codexCLI) != nil else {return "Codex CLI not found."}
+            let hasAuth = fm.fileExists(atPath:home+"/.codex/auth.json")
+            return hasAuth
+                ? "Persistent codex app-server (warm thread, Set-of-Mark vision, live tool calls, optional 2x Fast tier — zero API key)."
+                : "Codex CLI found. Sign in to ChatGPT / Codex first."
+        default:
+            return ""
+        }
+    }
+
+    static func listCLIModels(for backend:Backend) async throws -> [String] {
+        switch backend {
+        case .claudeCode:
+            return presetModels(for:.claudeCode)
+        case .codexCLI:
+            if let live = try? await CodexAppServer.shared.listVisionModels(), !live.isEmpty {
+                return live.map{$0.id}
+            }
+            let cached = cachedCodexModels()
+            return cached.isEmpty ? presetModels(for:.codexCLI) : cached
+        case .antigravity:
+            guard let bin = binary(for:.antigravity) else {throw ModelFailure(description:"Antigravity CLI (agy) not found.")}
+            let out = try await runOneShot(executable:bin, args:["models"], stdin:nil, timeout:15)
+            let slugs = out.components(separatedBy:.newlines).compactMap { line -> String? in
+                let trimmed = line.trimmingCharacters(in:.whitespaces)
+                guard !trimmed.isEmpty, !trimmed.lowercased().hasPrefix("fetching"), let first = trimmed.split(whereSeparator:{$0 == "\t" || $0 == " "}).first else {return nil}
+                let slug = String(first)
+                return slug.contains("-") ? slug : nil
+            }
+            return slugs.isEmpty ? presetModels(for:.antigravity) : slugs
+        default:
+            return []
+        }
+    }
+
+    static func runOneShot(executable:String, args:[String], stdin:Data?, timeout:TimeInterval, scrubAPIKeys:Bool = false) async throws -> String {
+        final class ProcBox: @unchecked Sendable {
+            let lock = NSLock()
+            var proc:Process?
+            var cancelled = false
+            func set(_ p:Process) -> Bool {
+                lock.lock(); defer {lock.unlock()}
+                if cancelled {return false}
+                proc = p
+                return true
+            }
+            func cancel() {
+                let p:Process? = lock.withLock { cancelled = true; let cur = proc; proc = nil; return cur }
+                if let p, p.isRunning {p.terminate()}
+            }
+        }
+        let box = ProcBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos:.userInitiated).async {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath:executable)
+                    proc.arguments = args
+                    proc.environment = HarnessRuntime.cleanSubprocessEnvironment(scrubAPIKeys:scrubAPIKeys)
+                    let outPipe = Pipe(), errPipe = Pipe()
+                    proc.standardOutput = outPipe
+                    proc.standardError = errPipe
+                    var inPipe:Pipe?
+                    if stdin != nil {
+                        let p = Pipe()
+                        _ = fcntl(p.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                        proc.standardInput = p
+                        inPipe = p
+                    }
+                    guard box.set(proc) else {
+                        cont.resume(throwing:CancellationError())
+                        return
+                    }
+                    do {
+                        try proc.run()
+                    } catch {
+                        cont.resume(throwing:ModelFailure(description:"Couldn’t start CLI: \(error.localizedDescription)"))
+                        return
+                    }
+                    if box.lock.withLock({box.cancelled}) {
+                        if proc.isRunning {proc.terminate()}
+                        cont.resume(throwing:CancellationError())
+                        return
+                    }
+                    // Drain stdout & stderr concurrently BEFORE waiting for exit to prevent 64 KB POSIX pipe deadlock!
+                    final class DataBox: @unchecked Sendable {
+                        let lock = NSLock()
+                        var out = Data()
+                        var err = Data()
+                    }
+                    let io = DataBox()
+                    let ioGroup = DispatchGroup()
+                    ioGroup.enter()
+                    DispatchQueue.global(qos:.utility).async {
+                        let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+                        io.lock.withLock {io.out = d}
+                        ioGroup.leave()
+                    }
+                    ioGroup.enter()
+                    DispatchQueue.global(qos:.utility).async {
+                        let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+                        io.lock.withLock {io.err = d}
+                        ioGroup.leave()
+                    }
+                    if let data = stdin, let inPipe {
+                        DispatchQueue.global(qos:.utility).async {
+                            try? inPipe.fileHandleForWriting.write(contentsOf:data)
+                            try? inPipe.fileHandleForWriting.close()
+                        }
+                    }
+                    let deadline = DispatchTime.now() + timeout
+                    let sem = DispatchSemaphore(value:0)
+                    proc.terminationHandler = { _ in sem.signal() }
+                    if sem.wait(timeout:deadline) == .timedOut {
+                        let pid = proc.processIdentifier
+                        proc.terminate()
+                        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now() + 0.4) {
+                            if proc.isRunning && pid > 0 { kill(pid, SIGKILL) }
+                        }
+                        cont.resume(throwing:ModelFailure(description:"CLI request timed out after \(Int(timeout))s."))
+                        return
+                    }
+                    if box.lock.withLock({box.cancelled}) {
+                        cont.resume(throwing:CancellationError())
+                        return
+                    }
+                    _ = ioGroup.wait(timeout:.now() + 2.0)
+                    let (outData, errData) = io.lock.withLock {(io.out, io.err)}
+                    let outStr = String(data:outData, encoding:.utf8) ?? ""
+                    let errStr = String(data:errData, encoding:.utf8) ?? ""
+                    if proc.terminationStatus != 0 {
+                        let msg = Self.friendlyCLIError(errStr.isEmpty ? outStr : errStr)
+                        cont.resume(throwing:ModelFailure(description:msg))
+                        return
+                    }
+                    cont.resume(returning:outStr)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    static func friendlyCLIError(_ raw:String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("usage limit") || lower.contains("rate limit") || lower.contains("quota") {
+            if lower.contains("switch to gemini") {
+                return "Third-party model quota reached in Antigravity. Switch to a Gemini model (e.g. gemini-4-hydrogen-low) in Settings."
+            }
+            return "Usage or rate limit reached for this CLI provider. Switch models or providers in Settings."
+        }
+        if lower.contains("not logged in") || lower.contains("authentication required") || lower.contains("auth login") || lower.contains("invalid api key") {
+            return "This CLI isn’t signed in. Authenticate it in Terminal or choose another provider."
+        }
+        let firstLine = raw.components(separatedBy:.newlines).map{$0.trimmingCharacters(in:.whitespaces)}.first{!$0.isEmpty} ?? "CLI model request failed."
+        return String(SecretRedactor.redact(firstLine).prefix(180))
+    }
+}
+
+/// Manages persistent warm streaming sessions for Antigravity (`agy`) and Claude Code (`claude`),
+/// plus fast ephemeral vision turns for Codex CLI (`codex exec -i`).
+final class HarnessRuntime: @unchecked Sendable {
+    static let shared = HarnessRuntime()
+
+    private let lock = NSLock()
+    private let acpRPCSemaphore = DispatchSemaphore(value:1)
+    private let acpWriteLock = NSLock()
+    private var agyProc:Process?
+    private var agyIn:FileHandle?
+    private var agyOut:FileHandle?
+    private var agyBuffer = Data()
+    private var agyModel = ""
+    private var agyTurnCount = 0
+    private var agyACPProc:Process?
+    private var agyACPIn:FileHandle?
+    private var agyACPOut:FileHandle?
+    private var agyACPBuffer = Data()
+    private var agyACPModel = ""
+    private var agyACPSessionID = ""
+    private var agyACPTurnCount = 0
+    private var agyACPNextReqID = 1
+    private var agyACPActiveSessionID:String?
+    private var agyACPCancelledAt:Date?
+    private var agyACPFailedUnavailable = false
+    private var agyACPPrewarming = false
+    private var claudeProc:Process?
+    private var claudeIn:FileHandle?
+    private var claudeOut:FileHandle?
+    private var claudeBuffer = Data()
+    private var claudeModel = ""
+    private var activeProcess:Process?
+
+    private let visionDir:URL
+
+    init() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("blueski-vision-\(getuid())", isDirectory:true)
+        try? FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
+        _ = chmod(dir.path, 0o700)
+        self.visionDir = dir
+    }
+
+    func reset() {
+        if self === HarnessRuntime.shared {CodexAppServer.shared.reset()}
+        closeWorkers()
+    }
+
+    func closeWorkers() {
+        lock.lock()
+        let procs = [agyProc, agyACPProc, claudeProc, activeProcess].compactMap{$0}
+        let activeSID = agyACPActiveSessionID
+        let acpIn = agyACPIn
+        agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0
+        agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
+        agyACPModel = ""; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPNextReqID = 1
+        agyACPActiveSessionID = nil; agyACPCancelledAt = nil; agyACPPrewarming = false
+        claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""
+        activeProcess = nil
+        lock.unlock()
+        if let acpIn, let activeSID, !activeSID.isEmpty {
+            sendACPCancel(sessionID:activeSID, via:acpIn)
+        }
+        for p in procs where p.isRunning {p.terminate()}
+    }
+
+    /// Silently start the warm CLI worker ahead of time so the first user command has zero cold-start delay.
+    func prewarm(backend:Backend, model:String, preferences:String = "") {
+        if backend == .codexCLI {
+            CodexAppServer.shared.prewarm(model:model.isEmpty ? CLILocator.defaultModel(for:.codexCLI) : model,preferences:preferences)
+            return
+        }
+        guard backend == .antigravity || backend == .claudeCode,
+              let bin = CLILocator.binary(for:backend) else {return}
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:backend) : model
+        DispatchQueue.global(qos:.utility).async {
+            if backend == .antigravity {
+                let useACP:Bool = self.lock.withLock { !self.agyACPFailedUnavailable }
+                if useACP {
+                    let alreadyPrewarming:Bool = self.lock.withLock {
+                        if self.agyACPPrewarming {return true}
+                        if let p = self.agyACPProc, p.isRunning, !self.agyACPSessionID.isEmpty, self.agyACPModel == chosen {
+                            return true
+                        }
+                        self.agyACPPrewarming = true
+                        return false
+                    }
+                    if alreadyPrewarming {return}
+                    self.acpRPCSemaphore.wait()
+                    defer {
+                        self.lock.withLock { self.agyACPPrewarming = false }
+                        self.acpRPCSemaphore.signal()
+                    }
+                    _ = try? self.ensureACPSession(bin:bin, model:chosen, isolateNewSession:false)
+                } else {
+                    _ = try? self.ensureAgy(bin:bin, model:chosen)
+                }
+            } else if backend == .claudeCode {
+                _ = try? self.ensureClaude(bin:bin, model:chosen)
+            }
+        }
+    }
+
+    func cancelActive() {
+        CodexAppServer.shared.cancelActiveTurn()
+        lock.lock()
+        let p = activeProcess
+        let acpProc = agyACPProc
+        let acpIn = agyACPIn
+        let sid = agyACPActiveSessionID
+        if sid != nil { agyACPCancelledAt = Date() }
+        activeProcess = nil
+        lock.unlock()
+        if let acpIn, let sid, !sid.isEmpty, acpProc?.isRunning == true {
+            sendACPCancel(sessionID:sid, via:acpIn)
+        }
+        if let p, p !== acpProc, p.isRunning {p.terminate()}
+    }
+
+    /// Build `agy acp` stdio launch arguments with default customizations and telemetry disabled for low startup latency.
+    static func agyACPArguments() -> [String] {
+        ["acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
+    }
+
+    /// Infer ACP `thought_level` from a model slug, defaulting to `"low"` for interactive UI latency.
+    static func acpThoughtLevel(for model:String) -> String {
+        let lower = model.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        if lower.hasSuffix("-xhigh") {return "xhigh"}
+        if lower.hasSuffix("-high") {return "high"}
+        if lower.hasSuffix("-medium") {return "medium"}
+        return "low"
+    }
+
+    /// Build JSON-RPC `session/prompt` parameters with optional inline multimodal image before the text block.
+    static func agyACPPromptParams(sessionID:String, text:String, imageData:Data?, mimeType:String = "image/jpeg") -> [String:Any] {
+        var blocks:[[String:Any]] = []
+        if let imageData, !imageData.isEmpty {
+            blocks.append([
+                "type":"image",
+                "mimeType":mimeType,
+                "data":imageData.base64EncodedString()
+            ])
+        }
+        blocks.append(["type":"text","text":text])
+        return ["sessionId":sessionID, "prompt":blocks]
+    }
+
+    /// Parse one NDJSON message emitted by `agy acp` while awaiting `requestID`.
+    static func parseACPStreamEvent(_ obj:[String:Any], requestID:Int, expectedSessionID:String) -> (delta:String?, finished:Bool, error:String?) {
+        if obj["method"] as? String == "session/update",
+           let params = obj["params"] as? [String:Any],
+           let sid = params["sessionId"] as? String, sid == expectedSessionID,
+           let upd = params["update"] as? [String:Any],
+           upd["sessionUpdate"] as? String == "agent_message_chunk",
+           let content = upd["content"] as? [String:Any],
+           let text = content["text"] as? String, !text.isEmpty {
+            return (text, false, nil)
+        }
+        if let respID = obj["id"] as? Int, respID == requestID {
+            if let err = obj["error"] as? [String:Any] {
+                let base = err["message"] as? String ?? "Antigravity ACP error."
+                let detail = (err["data"] as? [String:Any])?["details"] as? String
+                let combined = (detail?.isEmpty == false) ? "\(base) \(detail!)" : base
+                return (nil, true, CLILocator.friendlyCLIError(combined))
+            }
+            return (nil, true, nil)
+        }
+        return (nil, false, nil)
+    }
+
+    /// Build `agy` launch arguments cleanly, omitting `--effort=low` when the model slug already carries an effort tier
+    /// (`-low`, `-medium`, `-high`, `-xhigh`), preventing `agy` from rejecting non-low models.
+    static func agyArguments(model:String, visionDir:String) -> [String] {
+        let lower = model.lowercased()
+        let hasBuiltInEffort = lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-high") || lower.hasSuffix("-xhigh")
+        var args = ["--model=" + model]
+        if !hasBuiltInEffort {
+            args.append("--effort=low")
+        }
+        args += [
+            "--mode=auto",
+            "--add-dir=" + visionDir,
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+            "--disable-slash-commands"
+        ]
+        return args
+    }
+
+    /// Antigravity CLI (`agy`) cannot accept inline image blocks in `stream-json`; forcing `read_file` adds +10-12s per round.
+    /// Only require `read_file` upfront when the frame is unannotated (e.g. camera capture) or AX controls + OCR are sparse;
+    /// otherwise let the fallback model decide whether to inspect the screenshot path.
+    static func shouldForceAgyReadFile(controlCount:Int, ocrCount:Int, annotated:Bool) -> Bool {
+        !annotated || controlCount + ocrCount < 3
+    }
+
+    func ask(backend:Backend, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
+        switch backend {
+        case .antigravity:
+            return try await askAntigravity(model:model, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead)
+        case .claudeCode:
+            return try await askClaude(model:model, system:system, context:context, actions:actions, image:image)
+        case .codexCLI:
+            return try await askCodex(model:model, system:system, context:context, actions:actions, image:image)
+        default:
+            throw AgentError.invalid
+        }
+    }
+
+    private func writeTempJPEG(_ image:CGImage?) -> URL? {
+        guard let image, let data = WindowReader.jpegData(image, quality:0.78) else {return nil}
+        let file = visionDir.appendingPathComponent("frame-\(UUID().uuidString.prefix(8)).jpg")
+        do {
+            try data.write(to:file, options:.atomic)
+            try? FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath:file.path)
+            return file
+        } catch {
+            return nil
+        }
+    }
+
+    private static func readJSONLine(from handle:FileHandle, buffer:inout Data, timeout:TimeInterval) throws -> [String:Any] {
+        let deadline = Date().addingTimeInterval(timeout)
+        let fd = handle.fileDescriptor
+        var tmp = [UInt8](repeating:0, count:65536)
+        while true {
+            if let nl = buffer.firstIndex(of:10) {
+                let line = Data(buffer.prefix(upTo:nl))
+                buffer.removeSubrange(...nl)
+                if line.isEmpty {continue}
+                if let obj = try? JSONSerialization.jsonObject(with:line) as? [String:Any] {
+                    return obj
+                }
+                continue
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                throw ModelFailure(description:"CLI model timed out waiting for a response.")
+            }
+            var pfd = pollfd(fd:fd, events:Int16(POLLIN), revents:0)
+            let waitMs = Int32(min(250.0, max(10.0, remaining * 1000.0)))
+            let rc = Darwin.poll(&pfd, 1, waitMs)
+            if rc == 0 {continue}
+            if rc < 0 {
+                if errno == EINTR {continue}
+                throw ModelFailure(description:"CLI session closed unexpectedly.")
+            }
+            let n = Darwin.read(fd, &tmp, tmp.count)
+            if n < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {continue}
+                throw ModelFailure(description:"CLI session closed unexpectedly.")
+            }
+            if n == 0 {
+                throw ModelFailure(description:"CLI session closed unexpectedly.")
+            }
+            buffer.append(contentsOf:tmp.prefix(n))
+        }
+    }
+
+    private func batchInstruction(actions:[String]) -> String {
+        let list = actions.joined(separator:", ")
+        return """
+        Reply ONLY with a single raw JSON object (no markdown fences, no commentary):
+        {"note":"brief status phrase","steps":[{"action":"<one of: \(list)>","argument":"<raw value>"}]}
+        Include 1 to 4 steps. Stop the batch after any open, visit, drag, answer, clarify, done, search, or point action.
+        """
+    }
+
+    private func askAntigravity(model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
+        guard let bin = CLILocator.binary(for:.antigravity) else {
+            throw ModelFailure(description:"Antigravity CLI (agy) not found.")
+        }
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let tryACP:Bool = lock.withLock { !agyACPFailedUnavailable }
+        if tryACP {
+            do {
+                return try await askAntigravityACP(
+                    bin:bin,
+                    model:chosen,
+                    system:system,
+                    context:context,
+                    actions:actions,
+                    image:image,
+                    isolateNewSession:false,
+                    onDelta:nil
+                )
+            } catch let err as ACPUnavailableError {
+                _ = err
+                lock.withLock { agyACPFailedUnavailable = true }
+            }
+        }
+        return try await askAntigravityStreamJSON(bin:bin, model:chosen, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead)
+    }
+
+    /// Run isolated single-turn visual verification for Antigravity on a fresh ephemeral ACP `sessionId`
+    /// reusing the already-warm `agy acp` process (zero process spawn, zero temp-image `read_file`).
+    func verifyAntigravity(model:String, system:String, prompt:String, image:CGImage?) async throws -> String {
+        guard let bin = CLILocator.binary(for:.antigravity) else {
+            throw ModelFailure(description:"Antigravity CLI (agy) not found.")
+        }
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let tryACP:Bool = lock.withLock { !agyACPFailedUnavailable }
+        if tryACP {
+            do {
+                return try await askAntigravityACP(
+                    bin:bin,
+                    model:chosen,
+                    system:system,
+                    context:prompt,
+                    actions:["yes","no"],
+                    image:image,
+                    isolateNewSession:true,
+                    onDelta:nil
+                )
+            } catch let err as ACPUnavailableError {
+                _ = err
+                lock.withLock { agyACPFailedUnavailable = true }
+            }
+        }
+        let worker = HarnessRuntime()
+        defer {worker.closeWorkers()}
+        return try await worker.askAntigravityStreamJSON(
+            bin:bin,
+            model:chosen,
+            system:system,
+            context:prompt,
+            actions:["yes","no"],
+            image:image,
+            requireImageRead:true
+        )
+    }
+
+    /// Open a live delta stream over prewarmed `agy acp` (falling back seamlessly to `stream-json` if ACP is unavailable).
+    func startAntigravityStream(
+        model:String,
+        system:String,
+        context:String,
+        actions:[String],
+        image:CGImage?
+    ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
+        guard let bin = CLILocator.binary(for:.antigravity) else {
+            throw ModelFailure(description:"Antigravity CLI (agy) not found.")
+        }
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+
+        final class StreamBox: @unchecked Sendable {
+            let continuation:AsyncThrowingStream<String, Error>.Continuation
+            var acpSid:String?
+            var cancelledEarly = false
+            var emittedAny = false
+            let lock = NSLock()
+            init(continuation:AsyncThrowingStream<String, Error>.Continuation) {
+                self.continuation = continuation
+            }
+        }
+        var streamCont:AsyncThrowingStream<String, Error>.Continuation!
+        let stream = AsyncThrowingStream<String, Error> { streamCont = $0 }
+        let box = StreamBox(continuation:streamCont)
+
+        let workerTask = Task.detached(priority:.userInitiated) { [self] in
+            let tryACP:Bool = self.lock.withLock { !self.agyACPFailedUnavailable }
+            if tryACP {
+                do {
+                    _ = try await self.askAntigravityACP(
+                        bin:bin,
+                        model:chosen,
+                        system:system,
+                        context:context,
+                        actions:actions,
+                        image:image,
+                        isolateNewSession:false,
+                        onSessionReady: { sid in
+                            box.lock.withLock { box.acpSid = sid }
+                        },
+                        onDelta: { delta in
+                            box.lock.withLock { box.emittedAny = true }
+                            box.continuation.yield(delta)
+                        }
+                    )
+                    box.continuation.finish()
+                    return
+                } catch is ACPUnavailableError {
+                    let shouldFallback = box.lock.withLock { !box.cancelledEarly && !box.emittedAny }
+                    self.lock.withLock { self.agyACPFailedUnavailable = true }
+                    if !shouldFallback {
+                        box.continuation.finish()
+                        return
+                    }
+                } catch {
+                    let halted = box.lock.withLock { box.cancelledEarly }
+                    if halted {
+                        box.continuation.finish()
+                    } else {
+                        box.continuation.finish(throwing:error)
+                    }
+                    return
+                }
+            }
+
+            do {
+                let reply = try await self.askAntigravityStreamJSON(
+                    bin:bin,
+                    model:chosen,
+                    system:system,
+                    context:context,
+                    actions:actions,
+                    image:image,
+                    requireImageRead:true
+                )
+                let halted = box.lock.withLock { box.cancelledEarly }
+                if !halted {
+                    box.continuation.yield(reply)
+                }
+                box.continuation.finish()
+            } catch {
+                let halted = box.lock.withLock { box.cancelledEarly }
+                if halted {
+                    box.continuation.finish()
+                } else {
+                    box.continuation.finish(throwing:error)
+                }
+            }
+        }
+
+        let cancelFn:@Sendable () -> Void = { [self] in
+            workerTask.cancel()
+            let sid = box.lock.withLock {
+                box.cancelledEarly = true
+                return box.acpSid
+            }
+            if let sid { self.cancelACPSessionIfActive(sid) }
+        }
+        return (stream, cancelFn)
+    }
+
+    private struct ACPUnavailableError: Error {}
+
+    private func sendACPCancel(sessionID:String, via inHandle:FileHandle) {
+        let payload:[String:Any] = [
+            "jsonrpc":"2.0",
+            "method":"session/cancel",
+            "params":["sessionId":sessionID]
+        ]
+        guard var line = try? JSONSerialization.data(withJSONObject:payload) else {return}
+        line.append(10)
+        acpWriteLock.withLock {
+            try? inHandle.write(contentsOf:line)
+        }
+    }
+
+    private func cancelACPSessionIfActive(_ sessionID:String) {
+        lock.lock()
+        let inH = agyACPIn
+        let proc = agyACPProc
+        let matches = (agyACPActiveSessionID == sessionID)
+        if matches { agyACPCancelledAt = Date() }
+        lock.unlock()
+        if matches, let inH, proc?.isRunning == true {
+            sendACPCancel(sessionID:sessionID, via:inH)
+        }
+    }
+
+    private func acpTimeout(for model:String) -> TimeInterval {
+        let low = model.lowercased()
+        return (low.isEmpty || low.hasSuffix("-low")) ? 45 : 75
+    }
+
+    private func sendACPRequest(
+        method:String,
+        params:[String:Any],
+        inHandle:FileHandle,
+        outHandle:FileHandle,
+        buffer:inout Data,
+        expectedSessionID:String = "",
+        timeout:TimeInterval = 30,
+        onDelta:(@Sendable (String) -> Void)? = nil
+    ) throws -> (result:[String:Any], collectedText:String) {
+        let reqID:Int = lock.withLock {
+            let n = agyACPNextReqID
+            agyACPNextReqID += 1
+            return n
+        }
+        let payload:[String:Any] = [
+            "jsonrpc":"2.0",
+            "id":reqID,
+            "method":method,
+            "params":params
+        ]
+        var line = try JSONSerialization.data(withJSONObject:payload)
+        line.append(10)
+        try acpWriteLock.withLock {
+            try inHandle.write(contentsOf:line)
+        }
+        var chunks:[String] = []
+        let hardDeadline = Date().addingTimeInterval(timeout)
+        while true {
+            let cancelCutoff:Date? = expectedSessionID.isEmpty ? nil : lock.withLock {
+                agyACPActiveSessionID == expectedSessionID ? agyACPCancelledAt?.addingTimeInterval(1.5) : nil
+            }
+            let effectiveDeadline = cancelCutoff.map { min(hardDeadline, $0) } ?? hardDeadline
+            let remaining = effectiveDeadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                if cancelCutoff != nil { throw CancellationError() }
+                throw ModelFailure(description:"CLI model timed out waiting for a response.")
+            }
+            let stepTimeout = min(0.5, max(0.05, remaining))
+            let obj:[String:Any]
+            do {
+                obj = try Self.readJSONLine(from:outHandle, buffer:&buffer, timeout:stepTimeout)
+            } catch let err as ModelFailure where err.description == "CLI model timed out waiting for a response." {
+                continue
+            }
+            let parsed = Self.parseACPStreamEvent(obj, requestID:reqID, expectedSessionID:expectedSessionID)
+            if let d = parsed.delta {
+                chunks.append(d)
+                onDelta?(d)
+            }
+            if parsed.finished {
+                if let err = parsed.error {
+                    throw ModelFailure(description:err)
+                }
+                let res = obj["result"] as? [String:Any] ?? [:]
+                return (res, chunks.joined())
+            }
+        }
+    }
+
+    private func closeACP(ifMatches target:Process?) {
+        let old:Process? = lock.withLock {
+            guard target == nil || agyACPProc === target else {return nil}
+            let p = agyACPProc
+            agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
+            agyACPModel = ""; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPActiveSessionID = nil; agyACPCancelledAt = nil
+            if activeProcess === p {activeProcess = nil}
+            return p
+        }
+        if let old, old.isRunning {old.terminate()}
+    }
+
+    /// Ensure an initialized `agy acp` stdio process and a configured session exist (caller MUST hold `acpRPCSemaphore`).
+    private func ensureACPSession(bin:String, model:String, isolateNewSession:Bool) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data) {
+        let existing:(Process, FileHandle, FileHandle, String, Int, Data)? = lock.withLock {
+            guard let p = agyACPProc, p.isRunning, let inH = agyACPIn, let outH = agyACPOut else {return nil}
+            let buf = agyACPBuffer
+            agyACPBuffer = Data()
+            return (p, inH, outH, agyACPSessionID, agyACPTurnCount, buf)
+        }
+
+        let proc:Process
+        let inH:FileHandle
+        let outH:FileHandle
+        var localBuf:Data
+        var currentSID:String
+        var currentTurn:Int
+
+        if let existing {
+            (proc, inH, outH, currentSID, currentTurn, localBuf) = existing
+        } else {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath:bin)
+            p.currentDirectoryURL = visionDir
+            p.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
+            p.arguments = Self.agyACPArguments()
+            let inPipe = Pipe(), outPipe = Pipe()
+            _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            p.standardInput = inPipe
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            do {
+                try p.run()
+            } catch {
+                throw ACPUnavailableError()
+            }
+            let wH = inPipe.fileHandleForWriting
+            let rH = outPipe.fileHandleForReading
+            var initBuf = Data()
+            lock.withLock {
+                agyACPProc = p
+                agyACPIn = wH
+                agyACPOut = rH
+                agyACPBuffer = Data()
+                agyACPModel = ""
+                agyACPSessionID = ""
+                agyACPTurnCount = 0
+                agyACPNextReqID = 1
+            }
+            do {
+                let initRes = try sendACPRequest(
+                    method:"initialize",
+                    params:[
+                        "protocolVersion":1,
+                        "clientCapabilities":[:],
+                        "clientInfo":["name":"blueski","version":"2.7"]
+                    ],
+                    inHandle:wH,
+                    outHandle:rH,
+                    buffer:&initBuf,
+                    timeout:15
+                ).result
+                let supportsImage = ((initRes["agentCapabilities"] as? [String:Any])?["promptCapabilities"] as? [String:Any])?["image"] as? Bool ?? false
+                guard supportsImage else {
+                    closeACP(ifMatches:p)
+                    throw ACPUnavailableError()
+                }
+            } catch let err as ACPUnavailableError {
+                closeACP(ifMatches:p)
+                throw err
+            } catch {
+                closeACP(ifMatches:p)
+                throw ACPUnavailableError()
+            }
+            proc = p; inH = wH; outH = rH; localBuf = initBuf
+            currentSID = ""; currentTurn = 0
+        }
+
+        let needsNewMainSession = !isolateNewSession && (currentSID.isEmpty || lock.withLock { agyACPModel != model })
+        if isolateNewSession || needsNewMainSession {
+            do {
+                let created = try sendACPRequest(
+                    method:"session/new",
+                    params:["cwd":visionDir.path, "mcpServers":[]],
+                    inHandle:inH,
+                    outHandle:outH,
+                    buffer:&localBuf,
+                    timeout:25
+                ).result
+                guard let sid = created["sessionId"] as? String, !sid.isEmpty else {
+                    throw ModelFailure(description:"Antigravity ACP returned an empty session id.")
+                }
+                _ = try? sendACPRequest(
+                    method:"session/set_model",
+                    params:["sessionId":sid, "modelId":model],
+                    inHandle:inH,
+                    outHandle:outH,
+                    buffer:&localBuf,
+                    timeout:15
+                )
+                _ = try? sendACPRequest(
+                    method:"session/set_config_option",
+                    params:["sessionId":sid, "configId":"thought_level", "value":Self.acpThoughtLevel(for:model)],
+                    inHandle:inH,
+                    outHandle:outH,
+                    buffer:&localBuf,
+                    timeout:15
+                )
+                _ = try? sendACPRequest(
+                    method:"session/set_config_option",
+                    params:["sessionId":sid, "configId":"mode", "value":"plan"],
+                    inHandle:inH,
+                    outHandle:outH,
+                    buffer:&localBuf,
+                    timeout:15
+                )
+                if isolateNewSession {
+                    return (proc, inH, outH, sid, 0, localBuf)
+                }
+                lock.withLock {
+                    agyACPModel = model
+                    agyACPSessionID = sid
+                    agyACPTurnCount = 0
+                }
+                currentSID = sid
+                currentTurn = 0
+            } catch {
+                lock.withLock { agyACPBuffer = localBuf }
+                closeACP(ifMatches:proc)
+                throw error
+            }
+        }
+
+        return (proc, inH, outH, currentSID, currentTurn, localBuf)
+    }
+
+    private func askAntigravityACP(
+        bin:String,
+        model:String,
+        system:String,
+        context:String,
+        actions:[String],
+        image:CGImage?,
+        isolateNewSession:Bool,
+        onSessionReady:(@Sendable (String) -> Void)? = nil,
+        onDelta:(@Sendable (String) -> Void)?
+    ) async throws -> String {
+        let jpegData:Data? = image.flatMap { WindowReader.jpegData($0, quality:0.68) }
+        if image != nil && jpegData == nil {
+            throw ModelFailure(description:"Could not encode window image for Antigravity.")
+        }
+
+        final class CancelBox: @unchecked Sendable {
+            let lock = NSLock()
+            var sid:String?
+            func set(_ s:String) { lock.withLock { sid = s } }
+            func get() -> String? { lock.withLock { sid } }
+        }
+        let cancelBox = CancelBox()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos:.userInitiated).async {
+                    self.acpRPCSemaphore.wait()
+                    defer { self.acpRPCSemaphore.signal() }
+
+                    if Task.isCancelled {
+                        cont.resume(throwing:CancellationError())
+                        return
+                    }
+
+                    var startedProc:Process?
+                    var localBuf = Data()
+                    var didUpdateBuf = false
+                    defer {
+                        self.lock.withLock {
+                            if let p = startedProc, self.agyACPProc === p {
+                                if didUpdateBuf { self.agyACPBuffer = localBuf }
+                                if self.activeProcess === p { self.activeProcess = nil }
+                            }
+                            self.agyACPActiveSessionID = nil
+                            self.agyACPCancelledAt = nil
+                        }
+                    }
+
+                    do {
+                        let setup = try self.ensureACPSession(bin:bin, model:model, isolateNewSession:isolateNewSession)
+                        startedProc = setup.proc
+                        localBuf = setup.buffer
+                        didUpdateBuf = true
+                        let sid = setup.sessionID
+                        let turnNum = setup.turnNum
+                        cancelBox.set(sid)
+                        onSessionReady?(sid)
+
+                        self.lock.withLock {
+                            self.activeProcess = setup.proc
+                            self.agyACPActiveSessionID = sid
+                            self.agyACPCancelledAt = nil
+                            if !isolateNewSession { self.agyACPTurnCount += 1 }
+                        }
+
+                        let visionPrompt:String
+                        if jpegData != nil {
+                            visionPrompt = "\nThe current visual image is attached directly in this message (window screenshots include 0..1000 grid lines and cyan numbered badges when annotated). Do NOT call any tools or read_file. Inspect the attached image alongside Active URL, Numbered controls, and Visible screen text @(x,y), and reply IMMEDIATELY with ONLY the raw JSON object."
+                        } else {
+                            visionPrompt = "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
+                        }
+
+                        let formatPrompt = turnNum == 0
+                            ? "Mac agent. No tools or file reads. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
+                            : "\(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
+
+                        let fullPrompt = system + "\nDo not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an attached image is unreadable, report that limitation.\n" + formatPrompt
+
+                        let params = Self.agyACPPromptParams(
+                            sessionID:sid,
+                            text:fullPrompt,
+                            imageData:jpegData,
+                            mimeType:"image/jpeg"
+                        )
+                        let (_, reply) = try self.sendACPRequest(
+                            method:"session/prompt",
+                            params:params,
+                            inHandle:setup.inHandle,
+                            outHandle:setup.outHandle,
+                            buffer:&localBuf,
+                            expectedSessionID:sid,
+                            timeout:self.acpTimeout(for:model),
+                            onDelta:onDelta
+                        )
+
+                        if !isolateNewSession {
+                            let shouldRotate:Bool = self.lock.withLock {
+                                guard self.agyACPProc === setup.proc else {return false}
+                                return self.agyACPTurnCount >= 8
+                            }
+                            if shouldRotate {
+                                self.lock.withLock {
+                                    self.agyACPSessionID = ""
+                                    self.agyACPTurnCount = 0
+                                }
+                            }
+                        }
+
+                        cont.resume(returning:reply)
+                    } catch let err as ACPUnavailableError {
+                        self.closeACP(ifMatches:startedProc)
+                        didUpdateBuf = false
+                        cont.resume(throwing:err)
+                    } catch {
+                        // On mid-turn timeout or stream desync, reset session state cleanly so next turn starts fresh.
+                        if let p = startedProc {
+                            self.closeACP(ifMatches:p)
+                            didUpdateBuf = false
+                        }
+                        cont.resume(throwing:error)
+                    }
+                }
+            }
+        } onCancel: {
+            if let sid = cancelBox.get() {
+                self.cancelACPSessionIfActive(sid)
+            } else {
+                self.cancelActive()
+            }
+        }
+    }
+
+    private func askAntigravityStreamJSON(bin:String, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let imgFile = writeTempJPEG(image)
+        if image != nil && imgFile == nil {throw ModelFailure(description:"Could not prepare the window image for Antigravity.")}
+        defer {if let imgFile {try? FileManager.default.removeItem(at:imgFile)}}
+
+        let visionPrompt:String
+        if let imgFile, requireImageRead {
+            visionPrompt = "\nAn annotated screenshot of the active window (with 0..1000 grid lines and numbered badges) is at \(imgFile.path). Call read_file on that image first, then output ONLY the JSON object."
+        } else if let imgFile {
+            visionPrompt = "\nAn annotated screenshot (with 0..1000 grid lines and numbered badges) is at \(imgFile.path). Answer immediately with ONLY the raw JSON object if Active URL, Numbered controls, and Visible screen text @(x,y) are sufficient; if the task requires visual, spatial, layout, or color inspection, call read_file on \(imgFile.path) first."
+        } else {
+            visionPrompt = "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos:.userInitiated).async {
+                    do {
+                        let (proc, inHandle, outHandle, turnNum, initialBuf) = try self.checkoutAgy(bin:bin, model:chosen)
+
+                        let formatPrompt = turnNum == 0
+                            ? "Mac agent. No tools unless image path given. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
+                            : "Actions: \(actions.joined(separator:",")).\(visionPrompt)\n\(context)"
+
+                        let fullPrompt = system + "\nUse only the supplied screenshot file when requested. Do not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an image cannot be read, report that limitation.\n" + formatPrompt
+                        let payload:[String:Any] = ["event":"user","message":["content":fullPrompt]]
+                        var line = try JSONSerialization.data(withJSONObject:payload)
+                        line.append(10)
+                        try inHandle.write(contentsOf:line)
+
+                        var localBuf = initialBuf
+                        defer {
+                            let shouldRotate:Bool = self.lock.withLock {
+                                guard self.agyProc === proc else {return false}
+                                self.agyBuffer = localBuf
+                                if self.activeProcess === proc {self.activeProcess = nil}
+                                return self.agyTurnCount >= 10
+                            }
+                            // Rotate after 10 turns so warm session stays fast across multiple tasks without context bloat.
+                            if shouldRotate {
+                                self.closeAgy(ifMatches:proc)
+                                self.prewarm(backend:.antigravity, model:chosen)
+                            }
+                        }
+
+                        while true {
+                            let ev = try Self.readJSONLine(from:outHandle, buffer:&localBuf, timeout:75)
+                            if ev["event"] as? String == "result", let res = ev["result"] as? [String:Any] {
+                                let status = res["status"] as? String ?? ""
+                                if status != "SUCCESS" {
+                                    let err = res["error"] as? String ?? "Antigravity CLI returned \(status)."
+                                    throw ModelFailure(description:CLILocator.friendlyCLIError(err))
+                                }
+                                let text = res["response"] as? String ?? ""
+                                cont.resume(returning:text)
+                                return
+                            }
+                        }
+                    } catch {
+                        self.closeAgy(ifMatches:nil)
+                        cont.resume(throwing:error)
+                    }
+                }
+            }
+        } onCancel: {
+            self.reset()
+        }
+    }
+
+    /// Scrub dead ephemeral proxy environment variables (e.g. if Blueski was launched from an IDE/sandbox shell
+    /// whose temporary localhost proxy & CA cert file exited after launch), and optionally scrub provider API keys.
+    static func cleanSubprocessEnvironment(from base:[String:String] = ProcessInfo.processInfo.environment, scrubAPIKeys:Bool = false) -> [String:String] {
+        var env = base
+        let caPath = env["SSL_CERT_FILE"] ?? env["CURL_CA_BUNDLE"] ?? env["REQUESTS_CA_BUNDLE"] ?? ""
+        let proxyVal = (env["HTTPS_PROXY"] ?? env["https_proxy"] ?? env["HTTP_PROXY"] ?? env["http_proxy"] ?? "").lowercased()
+        let deadTempProxy = (!caPath.isEmpty && !FileManager.default.fileExists(atPath:caPath))
+            || (proxyVal.contains("127.0.0.1") && caPath.contains("proxy_cert_"))
+        if deadTempProxy {
+            for k in ["HTTP_PROXY","HTTPS_PROXY","http_proxy","https_proxy","ALL_PROXY","all_proxy",
+                      "SSL_CERT_FILE","CURL_CA_BUNDLE","REQUESTS_CA_BUNDLE","AWS_CA_BUNDLE",
+                      "NODE_EXTRA_CA_CERTS","PIP_CERT","GIT_SSL_CAINFO","GRPC_DEFAULT_SSL_ROOTS_FILE_PATH","npm_config_cafile"] {
+                env.removeValue(forKey:k)
+            }
+        }
+        if scrubAPIKeys {
+            for k in ["OPENAI_API_KEY","CODEX_API_KEY","OPENROUTER_API_KEY","GEMINI_API_KEY","AI_GATEWAY_API_KEY","ANTHROPIC_API_KEY"] {
+                env.removeValue(forKey:k)
+            }
+        }
+        return env
+    }
+
+    private func closeAgy(ifMatches target:Process?) {
+        let old:Process? = lock.withLock {
+            guard target == nil || agyProc === target else {return nil}
+            let p = agyProc
+            agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0
+            if activeProcess === p {activeProcess = nil}
+            return p
+        }
+        if let old, old.isRunning {old.terminate()}
+    }
+
+    private func closeClaude(ifMatches target:Process?) {
+        let old:Process? = lock.withLock {
+            guard target == nil || claudeProc === target else {return nil}
+            let p = claudeProc
+            claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""
+            if activeProcess === p {activeProcess = nil}
+            return p
+        }
+        if let old, old.isRunning {old.terminate()}
+    }
+
+    private func ensureAgyLocked(bin:String, model:String) throws -> (Process, FileHandle, FileHandle) {
+        if let p = agyProc, p.isRunning, agyModel == model, let inH = agyIn, let outH = agyOut {
+            return (p, inH, outH)
+        }
+        if let old = agyProc, old.isRunning {old.terminate()}
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath:bin)
+        proc.currentDirectoryURL = visionDir
+        proc.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
+        proc.arguments = Self.agyArguments(model:model, visionDir:visionDir.path)
+        let inPipe = Pipe(), outPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        agyProc = proc
+        agyIn = inPipe.fileHandleForWriting
+        agyOut = outPipe.fileHandleForReading
+        agyBuffer = Data()
+        agyModel = model
+        agyTurnCount = 0
+        return (proc, inPipe.fileHandleForWriting, outPipe.fileHandleForReading)
+    }
+
+    private func ensureAgy(bin:String, model:String) throws -> Process {
+        try lock.withLock { try ensureAgyLocked(bin:bin, model:model).0 }
+    }
+
+    private func checkoutAgy(bin:String, model:String) throws -> (Process, FileHandle, FileHandle, Int, Data) {
+        try lock.withLock {
+            let (proc, inH, outH) = try ensureAgyLocked(bin:bin, model:model)
+            activeProcess = proc
+            let turnNum = agyTurnCount
+            agyTurnCount += 1
+            let buf = agyBuffer
+            agyBuffer = Data()
+            return (proc, inH, outH, turnNum, buf)
+        }
+    }
+
+    private func askClaude(model:String, system:String, context:String, actions:[String], image:CGImage?) async throws -> String {
+        guard let bin = CLILocator.binary(for:.claudeCode) else {
+            throw ModelFailure(description:"Claude Code CLI (claude) not found.")
+        }
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.claudeCode) : model
+        let fullText = "\(system)\n\n\(batchInstruction(actions:actions))\n\n\(context)"
+        var blocks:[[String:Any]] = []
+        if let image, let jpeg = WindowReader.jpegData(image, quality:0.78) {
+            blocks.append([
+                "type":"image",
+                "source":[
+                    "type":"base64",
+                    "media_type":"image/jpeg",
+                    "data":jpeg.base64EncodedString()
+                ]
+            ])
+        }
+        blocks.append(["type":"text","text":fullText])
+        let payload:[String:Any] = [
+            "type":"user",
+            "message":["role":"user","content":blocks]
+        ]
+        var encodedLine = try JSONSerialization.data(withJSONObject:payload)
+        encodedLine.append(10)
+        let lineData = encodedLine
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                DispatchQueue.global(qos:.userInitiated).async {
+                    var startedProc:Process?
+                    do {
+                        let (proc, inHandle, outHandle, initialBuf) = try self.checkoutClaude(bin:bin, model:chosen)
+                        startedProc = proc
+                        try inHandle.write(contentsOf:lineData)
+
+                        var localBuf = initialBuf
+                        defer {
+                            self.lock.withLock {
+                                guard self.claudeProc === proc else {return}
+                                self.claudeBuffer = localBuf
+                                if self.activeProcess === proc {self.activeProcess = nil}
+                            }
+                        }
+
+                        while true {
+                            let ev = try Self.readJSONLine(from:outHandle, buffer:&localBuf, timeout:60)
+                            if ev["type"] as? String == "result" {
+                                if ev["is_error"] as? Bool == true {
+                                    let err = ev["result"] as? String ?? "Claude Code failed. Run 'claude auth login' in Terminal."
+                                    throw ModelFailure(description:CLILocator.friendlyCLIError(err))
+                                }
+                                let text = ev["result"] as? String ?? ""
+                                cont.resume(returning:text)
+                                return
+                            }
+                        }
+                    } catch {
+                        self.closeClaude(ifMatches:startedProc)
+                        cont.resume(throwing:error)
+                    }
+                }
+            }
+        } onCancel: {
+            self.closeClaude(ifMatches:nil)
+        }
+    }
+
+    private func ensureClaudeLocked(bin:String, model:String) throws -> (Process, FileHandle, FileHandle) {
+        if let p = claudeProc, p.isRunning, claudeModel == model, let inH = claudeIn, let outH = claudeOut {
+            return (p, inH, outH)
+        }
+        if let old = claudeProc, old.isRunning {old.terminate()}
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath:bin)
+        proc.currentDirectoryURL = visionDir
+        proc.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
+        proc.arguments = [
+            "-p",
+            "--input-format","stream-json",
+            "--output-format","stream-json",
+            "--verbose",
+            "--tools","",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--effort","low",
+            "--model",model
+        ]
+        let inPipe = Pipe(), outPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        claudeProc = proc
+        claudeIn = inPipe.fileHandleForWriting
+        claudeOut = outPipe.fileHandleForReading
+        claudeBuffer = Data()
+        claudeModel = model
+        return (proc, inPipe.fileHandleForWriting, outPipe.fileHandleForReading)
+    }
+
+    private func ensureClaude(bin:String, model:String) throws -> Process {
+        try lock.withLock { try ensureClaudeLocked(bin:bin, model:model).0 }
+    }
+
+    private func checkoutClaude(bin:String, model:String) throws -> (Process, FileHandle, FileHandle, Data) {
+        try lock.withLock {
+            let (proc, inH, outH) = try ensureClaudeLocked(bin:bin, model:model)
+            activeProcess = proc
+            let buf = claudeBuffer
+            claudeBuffer = Data()
+            return (proc, inH, outH, buf)
+        }
+    }
+
+    private func askCodex(model:String, system:String, context:String, actions:[String], image:CGImage?) async throws -> String {
+        guard let bin = CLILocator.binary(for:.codexCLI) else {
+            throw ModelFailure(description:"Codex CLI not found.")
+        }
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.codexCLI) : model
+        let imgFile = writeTempJPEG(image)
+        let schemaFile = visionDir.appendingPathComponent("schema-\(UUID().uuidString.prefix(8)).json")
+        let outFile = visionDir.appendingPathComponent("out-\(UUID().uuidString.prefix(8)).json")
+        defer {
+            if let imgFile {try? FileManager.default.removeItem(at:imgFile)}
+            try? FileManager.default.removeItem(at:schemaFile)
+            try? FileManager.default.removeItem(at:outFile)
+        }
+        let schema = ModelConfig.batchSchema(actions:actions)
+        let schemaData = try JSONSerialization.data(withJSONObject:schema)
+        try schemaData.write(to:schemaFile, options:.atomic)
+        try? FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath:schemaFile.path)
+
+        var args = [
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "-s","read-only",
+            "-c","model_reasoning_effort=\"low\"",
+            "-m",chosen,
+            "--output-schema",schemaFile.path,
+            "-o",outFile.path
+        ]
+        if let imgFile {args += ["-i",imgFile.path]}
+        args.append("-")
+        let prompt = "\(system)\n\n\(batchInstruction(actions:actions))\n\n\(context)"
+
+        _ = try await CLILocator.runOneShot(executable:bin, args:args, stdin:Data(prompt.utf8), timeout:60, scrubAPIKeys:true)
+        guard let resultData = try? Data(contentsOf:outFile),
+              let resultText = String(data:resultData, encoding:.utf8),
+              !resultText.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            throw ModelFailure(description:"Codex CLI returned an empty response.")
+        }
+        return resultText
+    }
+}

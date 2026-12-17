@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "blueski": {
+      "command": "/Applications/Blueski.app/Contents/MacOS/blueski-mcp",
+      "args": []
+    }
+  }
+}

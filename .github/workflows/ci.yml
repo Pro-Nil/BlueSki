@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Hygiene & leak checks
+        run: ./scripts/ci-check.sh
+
+      - name: Verify public export preserves existing work
+        run: |
+          dest="$RUNNER_TEMP/Blueski-export"
+          ./scripts/prepare-public-repo.sh "$dest"
+          mkdir "$dest/.git"
+          echo keep > "$dest/.git/sentinel"
+          if ./scripts/prepare-public-repo.sh "$dest"; then exit 1; fi
+          grep -qx keep "$dest/.git/sentinel"
+          ln -s "$dest" "$dest-link"
+          if ./scripts/prepare-public-repo.sh "$dest-link"; then exit 1; fi
+          test -L "$dest-link"
+          grep -qx keep "$dest/.git/sentinel"
+
+      - name: Rust format, clippy, and unit tests
+        run: |
+          cargo fmt --manifest-path engine/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path engine/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path engine/Cargo.toml
+
+      - name: Build Blueski.app (ad-hoc Hardened Runtime)
+        env:
+          BLUESKI_ADHOC: "1"
+        run: ./scripts/build.sh
+
+      - name: Run Swift test suites & navigation compilation
+        run: ./scripts/test.sh
+
+      - name: Run Swift–Rust 15-tool MCP bridge test
+        run: ./scripts/bridge-test.sh
+
+      - name: Run local doctor CLI check
+        run: ../Blueski.app/Contents/MacOS/Blueski --doctor
+
+  rust-mcp-cross-platform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify portable Rust MCP engine on Linux
+        run: |
+          cargo check --locked --manifest-path engine/Cargo.toml --all-targets
+          cargo test --locked --manifest-path engine/Cargo.toml

@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a crash, incorrect desktop action, voice/vision issue, or build failure.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** include API keys, private screenshots, or security vulnerabilities here. For security issues, see `SECURITY.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Select provider ...
+        2. Run command "..."
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: macOS version, chip, and Blueski build
+      placeholder: "e.g., macOS 15.4, Apple M3, Blueski 2.7.0 (build 46)"
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Active AI Brain / Mode
+      options:
+        - Antigravity CLI
+        - Codex CLI
+        - Claude Code CLI
+        - Gemini / Gemini Live
+        - OpenRouter
+        - OpenAI
+        - Local server (Ollama / LM Studio / vLLM)
+        - Apple Intelligence
+        - Built-in commands / MCP bridge only
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `Blueski --doctor` (optional)
+      render: shell

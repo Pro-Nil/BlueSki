@@ -1,0 +1,55 @@
+name: Security Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "30 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks-and-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lint GitHub workflows (actionlint)
+        uses: raven-actions/actionlint@v2
+
+      - name: Leak & conflict gate
+        run: |
+          if grep -rnE --exclude=ci-check.sh --exclude=prepare-public-repo.sh \
+            '/Users/[a-zA-Z0-9._-]+/' \
+            README.md CHANGELOG.md SECURITY.md Makefile docs app/Sources app/Resources engine/Cargo.toml engine/deny.toml engine/src tests scripts .github; then
+            echo "Found hardcoded personal user path" >&2
+            exit 1
+          fi
+
+  cargo-deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Audit Rust crates (advisories, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: engine/Cargo.toml
+          arguments: --locked

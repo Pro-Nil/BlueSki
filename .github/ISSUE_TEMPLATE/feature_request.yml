@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement, provider integration, or workflow enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow are you trying to accomplish with Blueski?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like this to work (UI, voice, MCP tool, or planner)?
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Privacy / safety considerations (optional)
+      description: Does this require any new macOS permission or external network traffic?

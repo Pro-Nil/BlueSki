@@ -1,0 +1,31 @@
+# Build & packaging outputs
+engine/target/
+dist/
+.build/
+.swiftpm/
+*.xcresult
+*.app/
+*.dmg
+*.zip
+SHA256SUMS.txt
+update-manifest.signed.json
+
+# Python & editor caches
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*~
+
+# Local development, logs & private artifacts (never publish)
+Chat/
+History/
+Releases/
+Research/
+HANDOFF.md
+.scratch/
+.DS_Store
+*.log
+*.jsonl
+.env
+.env.*

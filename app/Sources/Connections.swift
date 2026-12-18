@@ -202,15 +202,15 @@ import SwiftUI
         case .antigravity:
             return CLILocator.binary(for: .antigravity) != nil
                 ? (true, "Warm Antigravity CLI · no API key needed")
-                : (false, "Antigravity CLI (agy) not found in PATH")
+                : (false, CLILocator.missingStatusLabel(for: .antigravity, concise: true))
         case .claudeCode:
             return CLILocator.binary(for: .claudeCode) != nil
                 ? (true, "Claude Code subscription · warm stream + vision")
-                : (false, "Claude Code CLI (claude) not found in PATH")
+                : (false, CLILocator.missingStatusLabel(for: .claudeCode, concise: true))
         case .codexCLI:
             return CLILocator.binary(for: .codexCLI) != nil
                 ? (true, "Persistent Codex daemon · warm Set-of-Mark vision")
-                : (false, "Codex CLI not found")
+                : (false, CLILocator.missingStatusLabel(for: .codexCLI, concise: true))
         case .local:
             return (true, "Loopback-only OpenAI-compatible server (127.0.0.1)")
         case .gemini, .openRouter, .openAI:
@@ -367,7 +367,7 @@ import SwiftUI
                     Text(status.text)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(status.ok ? .white.opacity(0.84) : Color.orange)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Spacer()
                 }
                 .help(config.backend.isSubscriptionCLI ? CLILocator.statusSummary(for: config.backend) : status.text)

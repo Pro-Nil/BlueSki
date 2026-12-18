@@ -236,7 +236,7 @@ enum SpeechPace:String, CaseIterable {
         req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
         req.shouldReportPartialResults = true
         req.taskHint = .dictation
-        req.contextualStrings = ["Blueski","Codex","Claude Code","Antigravity","new tab","next tab","previous tab","Reddit","Google Chrome","Wikipedia","in a new tab","Show controls","Scroll down","Scroll up","Click","Confirm","Cancel","Stop listening","Read window","Dictate","Write","New line","Press enter","Actually","Instead","Screenshot","Camera","Open camera","Diary","Downloads","Desktop","Documents","Folder","Copy it to"]
+        req.contextualStrings = ["Blueski","Codex","Claude Code","Antigravity","new tab","next tab","previous tab","Reddit","Google Chrome","Wikipedia","in a new tab","Show controls","Scroll down","Scroll up","Click","Confirm","Cancel","Stop listening","Read window","Dictate","Write","New line","Press enter","Actually","Instead","Screenshot","Screen recording","Record screen","Camera","Open camera","Diary","Downloads","Desktop","Documents","Folder","Copy it to"]
         route.set(req)
         task = recognizer.recognitionTask(with:req) { [weak self, weak req] result,error in
             DispatchQueue.main.async {

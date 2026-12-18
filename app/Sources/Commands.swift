@@ -1,7 +1,7 @@
 import Foundation
 
 enum Command: Equatable {
-    case siteSearch(String,String), visit(Visit), pointer, pointerDouble, pointerRight, moveXY(NormalizedPoint), moveRel(RelativeMove), clickXY(NormalizedPoint), doubleClickXY(NormalizedPoint), rightClickXY(NormalizedPoint), dragXY(from:NormalizedPoint, to:NormalizedPoint, modifiers:[String] = []), wait(Int), key(Shortcut), mediaKey(keyType:Int32, repeatCount:Int, label:String), tileWindow(WindowTileLayout), copyLink, rewind, pixels(Int), pageScroll(Double), scrollMore, scrollMoreScaled(Double), read, ask(String), search(String), open(String), show, point(String), press(String), type(String), scroll(Int), screenshot(windowOnly:Bool, destination:String?), copyLatestScreenshot(String), moveLatestScreenshot(String), createFolder(name:String, parent:String?), openFolder(String), recordScreen(Int), annotateBox(x:Int, y:Int, w:Int, h:Int, text:String?), annotateCircle(x:Int, y:Int, r:Int, text:String?), annotateLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String?), annotateLabel(x:Int, y:Int, text:String), cameraOpen, cameraTask(String), stop, unknown(String)
+    case siteSearch(String,String), visit(Visit), pointer, pointerDouble, pointerRight, moveXY(NormalizedPoint), moveRel(RelativeMove), clickXY(NormalizedPoint), doubleClickXY(NormalizedPoint), rightClickXY(NormalizedPoint), dragXY(from:NormalizedPoint, to:NormalizedPoint, modifiers:[String] = []), wait(Int), key(Shortcut), mediaKey(keyType:Int32, repeatCount:Int, label:String), tileWindow(WindowTileLayout), copyLink, rewind, pixels(Int), pageScroll(Double), scrollMore, scrollMoreScaled(Double), read, ask(String), search(String), open(String), show, point(String), press(String), type(String), scroll(Int), screenshot(windowOnly:Bool, destination:String?), copyLatestScreenshot(String), moveLatestScreenshot(String), createFolder(name:String, parent:String?), openFolder(String), recordScreen(Int), openScreenRecorder, annotateBox(x:Int, y:Int, w:Int, h:Int, text:String?), annotateCircle(x:Int, y:Int, r:Int, text:String?), annotateLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String?), annotateLabel(x:Int, y:Int, text:String), cameraOpen, cameraTask(String), stop, unknown(String)
 
     /// Parse drag coordinates with optional modifier keys (`"350,300->550,500"`, `"350,300->550,500|shift"`, `"350,300 to 550,500|shift+alt"`).
     static func parseDragSpec(_ raw:String) -> (from:NormalizedPoint, to:NormalizedPoint, modifiers:[String])? {
@@ -523,12 +523,16 @@ enum Command: Equatable {
             }
         }
 
-        // Screen recording: "record 5 seconds" / "record screen for 10 seconds" / "record 3s"
-        if let rx = try? NSRegularExpression(pattern:#"(?i)^record(?:\s+(?:the\s+)?screen)?(?:\s+for)?\s+(\d+)\s*(?:seconds?|secs?|s)?$"#),
+        // Screen recording: explicit duration (1–15s) or interactive macOS Screen Recording controls
+        if let rx = try? NSRegularExpression(pattern:#"(?i)^(?:(?:start|begin|take|do)\s+(?:a\s+|the\s+|my\s+)?)?(?:screen\s*(?:rec|record|recording)|(?:rec|record|recording)(?:\s+(?:the|my)\s+screen|\s+screen)?)(?:\s+for)?\s+(\d+)\s*(?:seconds?|secs?|s)?$"#),
            let m = rx.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)),
            let numRange = Range(m.range(at:1), in:s),
            let secs = Int(s[numRange]), (1...15).contains(secs) {
             return .recordScreen(secs)
+        }
+        if let rx = try? NSRegularExpression(pattern:#"(?i)^(?:(?:start|open|begin|launch|show|take|make|do)\s+(?:a\s+|the\s+|my\s+)?screen\s*(?:rec|record|recording|recorder)|(?:start|begin)\s+(?:a\s+)?(?:screen\s+)?(?:rec|recording)|screen\s*(?:rec|record|recording|recorder)|record(?:\s+(?:the|my))?\s+screen)$"#),
+           rx.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)) != nil {
+            return .openScreenRecorder
         }
 
         // Copy / move latest screenshot to folder
@@ -630,6 +634,7 @@ enum Command: Equatable {
             if case .createFolder = parsed {steps.append(parsed); break}
             if case .openFolder = parsed {steps.append(parsed); break}
             if case .recordScreen = parsed {steps.append(parsed); break}
+            if case .openScreenRecorder = parsed {steps.append(parsed); break}
             if case .annotateLabel = parsed {steps.append(parsed); break}
             if case .type(let payload) = parsed {
                 let lower = payload.lowercased()

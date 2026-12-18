@@ -84,10 +84,15 @@ final class CodexAppServer: @unchecked Sendable {
     private var activeTurnID:String?
     private var activeThreadID:String?
     private var activeEventHandler:(([String:Any]) -> Void)?
-    private var activeTurnCancel:(() -> Void)?
+    private var activeTurnCancel:((Error) -> Void)?
     private var threadHandlers:[String:([String:Any]) -> Void] = [:]
-    private var threadCancels:[String:() -> Void] = [:]
+    private var threadCancels:[String:(Error) -> Void] = [:]
     private var activeToolTasks:[UUID:Task<Void, Never>] = [:]
+    private var stderrLines:[String] = []
+    private static let turnIdleTimeout:TimeInterval = 45
+    private static let turnHardTimeout:TimeInterval = 240
+    private static let writerIdleTimeout:TimeInterval = 30
+    private static let writerHardTimeout:TimeInterval = 90
 
     private static func desktopToolSchema() -> [String:Any] { [
         "type":"function",
@@ -194,8 +199,46 @@ final class CodexAppServer: @unchecked Sendable {
         lock.withLock {proc?.isRunning == true}
     }
 
-    func reset() {
-        let (p, waiters, cancels, tools, ct) = lock.withLock { () -> (Process?, [CheckedContinuation<[String:Any], Error>], [() -> Void], [Task<Void, Never>], Task<Void, Error>?) in
+    private func appendStderr(_ chunk:Data) {
+        guard let text = String(data:chunk, encoding:.utf8), !text.isEmpty else {return}
+        let lines = text.components(separatedBy:.newlines)
+            .map { SecretRedactor.redact($0.trimmingCharacters(in:.whitespacesAndNewlines)) }
+            .filter { !$0.isEmpty }
+            .map { String($0.prefix(180)) }
+        guard !lines.isEmpty else {return}
+        lock.withLock {
+            stderrLines.append(contentsOf:lines)
+            if stderrLines.count > 8 {
+                stderrLines.removeFirst(stderrLines.count - 8)
+            }
+        }
+    }
+
+    private func stderrDiagnostic() -> String {
+        guard let last = lock.withLock({ stderrLines.last }), !last.isEmpty else {return ""}
+        return " (\(last))"
+    }
+
+    static func fatalErrorMessage(from msg:[String:Any]) -> String? {
+        guard (msg["method"] as? String) == "error" else {return nil}
+        let p = msg["params"] as? [String:Any] ?? [:]
+        if let willRetry = p["willRetry"] as? Bool, willRetry {return nil}
+        let errObj = p["error"] as? [String:Any]
+        let raw = (errObj?["message"] as? String) ?? (p["message"] as? String) ?? "Codex returned an error."
+        return CLILocator.friendlyCLIError(raw)
+    }
+
+    private static func makeWatchdog(interval:TimeInterval = 2.0, onTick:@escaping @Sendable () -> Void) -> DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(queue:DispatchQueue.global(qos:.utility))
+        timer.schedule(deadline:.now() + interval, repeating:interval)
+        timer.setEventHandler(handler:onTick)
+        timer.resume()
+        return timer
+    }
+
+    func reset(reason:ModelFailure? = nil) {
+        let failure = reason ?? ModelFailure(description:"Codex session reset.")
+        let (p, waiters, cancels, tools, ct) = lock.withLock { () -> (Process?, [CheckedContinuation<[String:Any], Error>], [(Error) -> Void], [Task<Void, Never>], Task<Void, Error>?) in
             let old = proc
             let w = Array(pending.values)
             var cs = Array(threadCancels.values)
@@ -209,17 +252,18 @@ final class CodexAppServer: @unchecked Sendable {
             activeTurnID = nil; activeThreadID = nil
             activeEventHandler = nil; activeTurnCancel = nil
             threadHandlers.removeAll(); threadCancels.removeAll(); activeToolTasks.removeAll()
+            stderrLines.removeAll()
             return (old, w, cs, ts, oldConnect)
         }
         ct?.cancel()
         for t in tools {t.cancel()}
-        for cancel in cancels {cancel()}
-        for cont in waiters {cont.resume(throwing:ModelFailure(description:"Codex session reset."))}
+        for cancel in cancels {cancel(failure)}
+        for cont in waiters {cont.resume(throwing:failure)}
         if let p, p.isRunning {p.terminate()}
     }
 
     func cancelActiveTurn() {
-        let (tid, turn, cancel, tools) = lock.withLock { () -> (String?, String?, (() -> Void)?, [Task<Void, Never>]) in
+        let (tid, turn, cancel, tools) = lock.withLock { () -> (String?, String?, ((Error) -> Void)?, [Task<Void, Never>]) in
             let t = activeThreadID ?? threadID
             let tr = activeTurnID
             let c = activeTurnCancel
@@ -239,7 +283,7 @@ final class CodexAppServer: @unchecked Sendable {
         if let tid, let turn {
             sendNotification(method:"turn/interrupt", params:["threadId":tid, "turnId":turn])
         }
-        cancel?()
+        cancel?(CancellationError())
     }
 
     private func launchToolTask(_ body:@escaping @Sendable () async -> Void) {
@@ -370,17 +414,19 @@ final class CodexAppServer: @unchecked Sendable {
                 ]
                 p.environment = HarnessRuntime.cleanSubprocessEnvironment(scrubAPIKeys:true)
                 p.currentDirectoryURL = FileManager.default.temporaryDirectory
-                let inPipe = Pipe(), outPipe = Pipe()
+                let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
                 _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
                 p.standardInput = inPipe
                 p.standardOutput = outPipe
-                p.standardError = FileHandle.nullDevice
+                p.standardError = errPipe
                 try p.run()
 
                 self.lock.withLock {
                     self.proc = p
                     self.stdinHandle = inPipe.fileHandleForWriting
+                    self.stderrLines.removeAll()
                 }
+                self.startStderrReader(errHandle:errPipe.fileHandleForReading, process:p)
                 self.startReader(outHandle:outPipe.fileHandleForReading, process:p)
             }
 
@@ -415,6 +461,19 @@ final class CodexAppServer: @unchecked Sendable {
         }
     }
 
+    private func startStderrReader(errHandle:FileHandle, process:Process) {
+        DispatchQueue.global(qos:.utility).async { [weak self] in
+            while true {
+                let chunk = errHandle.availableData
+                if chunk.isEmpty {break}
+                guard let self else {break}
+                let same = self.lock.withLock { self.proc === process }
+                if !same {break}
+                self.appendStderr(chunk)
+            }
+        }
+    }
+
     private func startReader(outHandle:FileHandle, process:Process) {
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             var buf = Data()
@@ -432,7 +491,10 @@ final class CodexAppServer: @unchecked Sendable {
             }
             guard let self else {return}
             let same = self.lock.withLock {self.proc === process}
-            if same {self.reset()}
+            if same {
+                let diag = self.stderrDiagnostic()
+                self.reset(reason:ModelFailure(description:"Codex exited unexpectedly\(diag). Try again or check Codex sign-in."))
+            }
         }
     }
 
@@ -629,6 +691,11 @@ final class CodexAppServer: @unchecked Sendable {
                     let p = msg["params"] as? [String:Any] ?? [:]
                     let msgThread = p["threadId"] as? String
                     let msgTurn = (p["turnId"] as? String) ?? ((p["turn"] as? [String:Any])?["id"] as? String)
+                    if method == "error", (msgThread == tid || msgThread == nil), (msgTurn == nil || msgTurn == curTurn),
+                       let errMsg = Self.fatalErrorMessage(from:msg) {
+                        finish(.failure(ModelFailure(description:errMsg)))
+                        return
+                    }
                     guard msgThread == tid && msgTurn == curTurn else {return}
                     switch method {
                     case "item/agentMessage/delta":
@@ -674,12 +741,12 @@ final class CodexAppServer: @unchecked Sendable {
                 // NEVER collides with or clobbers an active foreground user turn.
                 self.lock.withLock {
                     self.threadHandlers[tid] = handleEvent
-                    self.threadCancels[tid] = { [weak self] in
+                    self.threadCancels[tid] = { [weak self] err in
                         let tr = stateLock.withLock {expectedTurnID}
-                        if !tr.isEmpty {
+                        if err is CancellationError, !tr.isEmpty {
                             self?.sendNotification(method:"turn/interrupt", params:["threadId":tid, "turnId":tr])
                         }
-                        finish(.failure(CancellationError()))
+                        finish(.failure(err))
                     }
                 }
                 if Task.isCancelled {
@@ -723,7 +790,7 @@ final class CodexAppServer: @unchecked Sendable {
             }
         } onCancel: {
             let cancel = self.lock.withLock {self.threadCancels.removeValue(forKey:tid)}
-            cancel?()
+            cancel?(CancellationError())
         }
     }
 
@@ -755,30 +822,50 @@ final class CodexAppServer: @unchecked Sendable {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
-                let stateLock = NSLock()
-                let eventQueue = DispatchQueue(label:"local.blueski.codex.writer")
-                var finished = false
-                var expectedTurnID = ""
-                var fullText = ""
-                var pendingEvents:[[String:Any]] = []
+                final class WriterBox: @unchecked Sendable {
+                    let stateLock = NSLock()
+                    let eventQueue = DispatchQueue(label:"local.blueski.codex.writer")
+                    var finished = false
+                    var expectedTurnID = ""
+                    var fullText = ""
+                    var pendingEvents:[[String:Any]] = []
+                    let startedAt = ProcessInfo.processInfo.systemUptime
+                    var lastActivityAt = ProcessInfo.processInfo.systemUptime
+                    var watchdog:DispatchSourceTimer?
+                    let owner:CodexAppServer
+                    let tid:String
+                    let cont:CheckedContinuation<String, Error>
 
-                func finish(_ result:Result<String, Error>) {
-                    let shouldResume = stateLock.withLock { () -> Bool in
-                        guard !finished else {return false}
-                        finished = true
-                        return true
+                    init(owner:CodexAppServer, tid:String, cont:CheckedContinuation<String, Error>) {
+                        self.owner = owner; self.tid = tid; self.cont = cont
                     }
-                    guard shouldResume else {return}
-                    self.lock.withLock {
-                        self.threadHandlers.removeValue(forKey:tid)
-                        if self.activeThreadID == tid {
-                            self.activeTurnID = nil
-                            self.activeThreadID = nil
-                            self.activeEventHandler = nil
-                            self.activeTurnCancel = nil
+
+                    func finish(_ result:Result<String, Error>) {
+                        let (shouldResume, timer) = stateLock.withLock { () -> (Bool, DispatchSourceTimer?) in
+                            guard !finished else {return (false, nil)}
+                            finished = true
+                            let t = watchdog
+                            watchdog = nil
+                            return (true, t)
                         }
+                        timer?.cancel()
+                        guard shouldResume else {return}
+                        owner.lock.withLock {
+                            owner.threadHandlers.removeValue(forKey:tid)
+                            if owner.activeThreadID == tid {
+                                owner.activeTurnID = nil
+                                owner.activeThreadID = nil
+                                owner.activeEventHandler = nil
+                                owner.activeTurnCancel = nil
+                            }
+                        }
+                        cont.resume(with:result)
                     }
-                    cont.resume(with:result)
+                }
+                let box = WriterBox(owner:self, tid:tid, cont:cont)
+
+                @Sendable func finish(_ result:Result<String, Error>) {
+                    box.finish(result)
                 }
 
                 func processEvent(_ msg:[String:Any], curTurn:String) {
@@ -786,18 +873,24 @@ final class CodexAppServer: @unchecked Sendable {
                     let p = msg["params"] as? [String:Any] ?? [:]
                     let msgThread = p["threadId"] as? String
                     let msgTurn = (p["turnId"] as? String) ?? ((p["turn"] as? [String:Any])?["id"] as? String)
+                    if method == "error", (msgThread == tid || msgThread == nil), (msgTurn == nil || msgTurn == curTurn),
+                       let errMsg = Self.fatalErrorMessage(from:msg) {
+                        finish(.failure(ModelFailure(description:errMsg)))
+                        return
+                    }
                     guard msgThread == tid && msgTurn == curTurn else {return}
+                    box.stateLock.withLock { box.lastActivityAt = ProcessInfo.processInfo.systemUptime }
                     switch method {
                     case "item/agentMessage/delta":
                         if let delta = p["delta"] as? String, !delta.isEmpty {
-                            stateLock.withLock {fullText += delta}
+                            box.stateLock.withLock { box.fullText += delta }
                             onTokenDelta(delta)
                         }
                     case "turn/completed":
                         let turnObj = p["turn"] as? [String:Any] ?? [:]
                         let status = turnObj["status"] as? String ?? ""
                         if status == "completed" {
-                            finish(.success(stateLock.withLock {fullText}))
+                            finish(.success(box.stateLock.withLock { box.fullText }))
                         } else if status == "interrupted" {
                             finish(.failure(CancellationError()))
                         } else {
@@ -810,24 +903,49 @@ final class CodexAppServer: @unchecked Sendable {
                 }
 
                 func handleEvent(_ msg:[String:Any]) {
-                    eventQueue.async {
-                        let curTurn:String? = stateLock.withLock {
-                            if finished {return nil}
-                            if expectedTurnID.isEmpty {
-                                pendingEvents.append(msg)
+                    box.eventQueue.async {
+                        let curTurn:String? = box.stateLock.withLock {
+                            if box.finished {return nil}
+                            if box.expectedTurnID.isEmpty {
+                                box.pendingEvents.append(msg)
                                 return nil
                             }
-                            return expectedTurnID
+                            return box.expectedTurnID
                         }
                         if let curTurn { processEvent(msg, curTurn:curTurn) }
                     }
                 }
 
+                let timer = Self.makeWatchdog { [weak self] in
+                    guard let self else {return}
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let reason = box.stateLock.withLock { () -> String? in
+                        guard !box.finished else {return nil}
+                        if now - box.lastActivityAt >= Self.writerIdleTimeout {
+                            return "Codex writer stopped responding after \(Int(Self.writerIdleTimeout))s"
+                        }
+                        if now - box.startedAt >= Self.writerHardTimeout {
+                            return "Codex writer exceeded \(Int(Self.writerHardTimeout))s"
+                        }
+                        return nil
+                    }
+                    guard let reason else {return}
+                    let tr = box.stateLock.withLock { box.expectedTurnID }
+                    let diag = self.stderrDiagnostic()
+                    if !tr.isEmpty {
+                        self.sendNotification(method:"turn/interrupt", params:["threadId":tid, "turnId":tr])
+                    }
+                    let err = ModelFailure(description:"\(reason)\(diag). Session reset — try again or switch providers.")
+                    self.reset(reason:err)
+                    finish(.failure(err))
+                }
+                box.stateLock.withLock { box.watchdog = timer }
+
                 self.lock.withLock {
                     self.activeThreadID = tid
                     self.activeEventHandler = handleEvent
                     self.threadHandlers[tid] = handleEvent
-                    self.activeTurnCancel = { finish(.failure(CancellationError())) }
+                    self.activeTurnCancel = { err in finish(.failure(err)) }
                 }
                 if Task.isCancelled {
                     finish(.failure(CancellationError()))
@@ -842,12 +960,12 @@ final class CodexAppServer: @unchecked Sendable {
                             finish(.failure(ModelFailure(description:"Codex did not return a turn ID.")))
                             return
                         }
-                        eventQueue.async {
-                            let (alreadyDone, buffered) = stateLock.withLock { () -> (Bool, [[String:Any]]) in
-                                if finished {return (true, [])}
-                                expectedTurnID = turnID
-                                let copy = pendingEvents
-                                pendingEvents.removeAll()
+                        box.eventQueue.async {
+                            let (alreadyDone, buffered) = box.stateLock.withLock { () -> (Bool, [[String:Any]]) in
+                                if box.finished {return (true, [])}
+                                box.expectedTurnID = turnID
+                                let copy = box.pendingEvents
+                                box.pendingEvents.removeAll()
                                 return (false, copy)
                             }
                             if alreadyDone {
@@ -913,6 +1031,10 @@ final class CodexAppServer: @unchecked Sendable {
                     var replyText = ""
                     var rounds = 0
                     var pendingEvents:[[String:Any]] = []
+                    let startedAt = ProcessInfo.processInfo.systemUptime
+                    var lastActivityAt = ProcessInfo.processInfo.systemUptime
+                    var inFlightTools = 0
+                    var watchdog:DispatchSourceTimer?
                     let owner:CodexAppServer
                     let tid:String
                     let cont:CheckedContinuation<(reply:String, rounds:Int), Error>
@@ -921,12 +1043,33 @@ final class CodexAppServer: @unchecked Sendable {
                         self.owner = owner; self.tid = tid; self.cont = cont
                     }
 
-                    func finish(_ result:Result<(reply:String, rounds:Int), Error>) {
-                        let shouldResume = stateLock.withLock { () -> Bool in
-                            guard !finished else {return false}
-                            finished = true
-                            return true
+                    func noteActivity() {
+                        stateLock.withLock { lastActivityAt = ProcessInfo.processInfo.systemUptime }
+                    }
+
+                    func beginTool() {
+                        stateLock.withLock {
+                            inFlightTools += 1
+                            lastActivityAt = ProcessInfo.processInfo.systemUptime
                         }
+                    }
+
+                    func endTool() {
+                        stateLock.withLock {
+                            inFlightTools = max(0, inFlightTools - 1)
+                            lastActivityAt = ProcessInfo.processInfo.systemUptime
+                        }
+                    }
+
+                    func finish(_ result:Result<(reply:String, rounds:Int), Error>) {
+                        let (shouldResume, timer) = stateLock.withLock { () -> (Bool, DispatchSourceTimer?) in
+                            guard !finished else {return (false, nil)}
+                            finished = true
+                            let t = watchdog
+                            watchdog = nil
+                            return (true, t)
+                        }
+                        timer?.cancel()
                         guard shouldResume else {return}
                         owner.lock.withLock {
                             owner.threadHandlers.removeValue(forKey:tid)
@@ -951,12 +1094,18 @@ final class CodexAppServer: @unchecked Sendable {
                     let p = msg["params"] as? [String:Any] ?? [:]
                     let msgThread = p["threadId"] as? String
                     let msgTurn = (p["turnId"] as? String) ?? ((p["turn"] as? [String:Any])?["id"] as? String)
+                    if method == "error", (msgThread == tid || msgThread == nil), (msgTurn == nil || msgTurn == curTurn),
+                       let errMsg = Self.fatalErrorMessage(from:msg) {
+                        finish(.failure(ModelFailure(description:errMsg)))
+                        return
+                    }
                     guard msgThread == tid && msgTurn == curTurn else {
                         if let id = msg["id"], method == "item/tool/call" {
                             self.sendToolResult(id:id, outcome:ToolOutcome(success:false, text:"Stale turn.", image:nil))
                         }
                         return
                     }
+                    box.noteActivity()
 
                     switch method {
                     case "item/tool/call":
@@ -970,7 +1119,9 @@ final class CodexAppServer: @unchecked Sendable {
                         let args = p["arguments"] as? [String:Any] ?? [:]
                         if toolName == "files" {
                             let req = FilesToolRequest.from(args:args)
+                            box.beginTool()
                             self.launchToolTask {
+                                defer { box.endTool() }
                                 let outcome = await onFilesCall?(req) ?? ToolOutcome(success:false, text:"Files tool unavailable.", image:nil)
                                 let stillActive = box.stateLock.withLock {!box.finished}
                                 if stillActive {
@@ -988,7 +1139,9 @@ final class CodexAppServer: @unchecked Sendable {
                         }
                         if toolName == "camera" {
                             let reason = (args["reason"] as? String ?? "Hold item steady in view").trimmingCharacters(in:.whitespacesAndNewlines)
+                            box.beginTool()
                             self.launchToolTask {
+                                defer { box.endTool() }
                                 let outcome = await onCameraCall?(reason) ?? ToolOutcome(success:false, text:"Camera unavailable.", image:nil)
                                 let stillActive = box.stateLock.withLock {!box.finished}
                                 if stillActive {
@@ -1016,7 +1169,9 @@ final class CodexAppServer: @unchecked Sendable {
                             return
                         }
                         let steps = parsedSteps
+                        box.beginTool()
                         self.launchToolTask {
+                            defer { box.endTool() }
                             let outcome = await onToolCall(steps, note, false)
                             let stillActive = box.stateLock.withLock {!box.finished}
                             if stillActive {
@@ -1076,11 +1231,36 @@ final class CodexAppServer: @unchecked Sendable {
                     }
                 }
 
+                let timer = Self.makeWatchdog { [weak self] in
+                    guard let self else {return}
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let reason = box.stateLock.withLock { () -> String? in
+                        guard !box.finished else {return nil}
+                        if box.inFlightTools == 0 && now - box.lastActivityAt >= Self.turnIdleTimeout {
+                            return "Codex stopped responding after \(Int(Self.turnIdleTimeout))s"
+                        }
+                        if now - box.startedAt >= Self.turnHardTimeout {
+                            return "Codex turn exceeded \(Int(Self.turnHardTimeout))s"
+                        }
+                        return nil
+                    }
+                    guard let reason else {return}
+                    let tr = box.stateLock.withLock {box.expectedTurnID}
+                    let diag = self.stderrDiagnostic()
+                    if !tr.isEmpty {
+                        self.sendNotification(method:"turn/interrupt", params:["threadId":tid, "turnId":tr])
+                    }
+                    let err = ModelFailure(description:"\(reason)\(diag). Session reset — try again or switch providers.")
+                    self.reset(reason:err)
+                    finish(.failure(err))
+                }
+                box.stateLock.withLock { box.watchdog = timer }
+
                 self.lock.withLock {
                     self.activeThreadID = tid
                     self.activeEventHandler = handleEvent
                     self.threadHandlers[tid] = handleEvent
-                    self.activeTurnCancel = { finish(.failure(CancellationError())) }
+                    self.activeTurnCancel = { err in finish(.failure(err)) }
                 }
                 if Task.isCancelled {
                     finish(.failure(CancellationError()))

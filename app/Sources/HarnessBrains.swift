@@ -3,33 +3,104 @@ import CoreGraphics
 import Darwin
 
 enum CLILocator {
-    static func binary(for backend:Backend) -> String? {
-        let fm = FileManager.default
-        let home = NSHomeDirectory()
+    static func binary(
+        for backend:Backend,
+        home:String = NSHomeDirectory(),
+        envPath:String? = ProcessInfo.processInfo.environment["PATH"],
+        isExecutable:(String) -> Bool = { FileManager.default.isExecutableFile(atPath:$0) }
+    ) -> String? {
         let candidates:[String]
         switch backend {
         case .antigravity:
-            candidates = [home+"/.local/bin/agy","/opt/homebrew/bin/agy","/usr/local/bin/agy"]
+            candidates = [
+                home+"/.local/bin/agy",
+                home+"/.antigravity/bin/agy",
+                home+"/.antigravity/agy/bin/agy",
+                home+"/.gemini/antigravity/bin/agy",
+                home+"/.gemini/bin/agy",
+                home+"/.npm-global/bin/agy",
+                home+"/bin/agy",
+                "/opt/homebrew/bin/agy",
+                "/usr/local/bin/agy",
+                "/Applications/Antigravity.app/Contents/Resources/bin/agy",
+                home+"/Applications/Antigravity.app/Contents/Resources/bin/agy"
+            ]
         case .claudeCode:
-            candidates = [home+"/.local/bin/claude","/opt/homebrew/bin/claude","/usr/local/bin/claude"]
+            candidates = [
+                home+"/.local/bin/claude",
+                home+"/.claude/local/claude",
+                home+"/.npm-global/bin/claude",
+                home+"/bin/claude",
+                "/opt/homebrew/bin/claude",
+                "/usr/local/bin/claude"
+            ]
         case .codexCLI:
             candidates = [
                 "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+                home+"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
                 "/Applications/Codex.app/Contents/Resources/codex",
-                home+"/.local/bin/codex","/opt/homebrew/bin/codex","/usr/local/bin/codex"
+                "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+                home+"/Applications/Codex.app/Contents/Resources/codex",
+                home+"/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+                home+"/.local/bin/codex",
+                home+"/.npm-global/bin/codex",
+                home+"/bin/codex",
+                "/opt/homebrew/bin/codex",
+                "/usr/local/bin/codex"
             ]
         default:
             return nil
         }
-        for path in candidates where fm.isExecutableFile(atPath:path) {return path}
-        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+        for path in candidates where isExecutable(path) {return path}
+        if let envPath {
             let name = backend == .antigravity ? "agy" : (backend == .claudeCode ? "claude" : "codex")
             for dir in envPath.split(separator:":") {
                 let p = String(dir)+"/"+name
-                if fm.isExecutableFile(atPath:p) {return p}
+                if isExecutable(p) {return p}
             }
         }
         return nil
+    }
+
+    static func installedAppPath(
+        for backend:Backend,
+        home:String = NSHomeDirectory(),
+        exists:(String) -> Bool = { FileManager.default.fileExists(atPath:$0) }
+    ) -> String? {
+        let candidates:[String]
+        switch backend {
+        case .antigravity:
+            candidates = ["/Applications/Antigravity.app", home+"/Applications/Antigravity.app"]
+        case .codexCLI:
+            candidates = [
+                "/Applications/Codex.app",
+                "/Applications/ChatGPT.app",
+                home+"/Applications/Codex.app",
+                home+"/Applications/ChatGPT.app"
+            ]
+        default:
+            return nil
+        }
+        return candidates.first(where:exists)
+    }
+
+    static func missingStatusLabel(for backend:Backend, concise:Bool = false) -> String {
+        switch backend {
+        case .antigravity:
+            if installedAppPath(for:.antigravity) != nil {
+                return concise ? "Antigravity app found · install agy CLI" : "App found · needs agy CLI"
+            }
+            return concise ? "Antigravity CLI (agy) not found in PATH" : "Not installed"
+        case .codexCLI:
+            if installedAppPath(for:.codexCLI) != nil {
+                return concise ? "App found · install codex CLI" : "App found · needs codex CLI"
+            }
+            return concise ? "Codex CLI not found" : "Not installed"
+        case .claudeCode:
+            return concise ? "Claude Code CLI (claude) not found in PATH" : "Not installed"
+        default:
+            return "Not installed"
+        }
     }
 
     static func defaultModel(for backend:Backend) -> String {
@@ -77,13 +148,25 @@ enum CLILocator {
         let home = NSHomeDirectory()
         switch backend {
         case .antigravity:
-            guard binary(for:.antigravity) != nil else {return "Antigravity CLI (agy) not found."}
+            guard binary(for:.antigravity) != nil else {
+                if let appPath = installedAppPath(for:.antigravity) {
+                    let appName = URL(fileURLWithPath:appPath).lastPathComponent
+                    return "\(appName) is installed, but the Antigravity CLI (agy) isn’t installed yet. Install agy into ~/.local/bin/agy or add it to PATH."
+                }
+                return "Antigravity CLI (agy) not found."
+            }
             return "Persistent Antigravity ACP server (warm session, inline Set-of-Mark vision, streaming actions — zero API key)."
         case .claudeCode:
             guard binary(for:.claudeCode) != nil else {return "Claude Code CLI (claude) not found."}
             return "Uses your Claude Code subscription (warm stream-json + inline screenshots). Run 'claude auth login' in Terminal if not yet signed in."
         case .codexCLI:
-            guard binary(for:.codexCLI) != nil else {return "Codex CLI not found."}
+            guard binary(for:.codexCLI) != nil else {
+                if let appPath = installedAppPath(for:.codexCLI) {
+                    let appName = URL(fileURLWithPath:appPath).lastPathComponent
+                    return "\(appName) is installed, but the Codex CLI isn’t found yet. Install Codex CLI or update the app."
+                }
+                return "Codex CLI not found."
+            }
             let hasAuth = fm.fileExists(atPath:home+"/.codex/auth.json")
             return hasAuth
                 ? "Persistent codex app-server (warm thread, Set-of-Mark vision, live tool calls, optional 2x Fast tier — zero API key)."

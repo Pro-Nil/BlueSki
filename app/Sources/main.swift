@@ -969,7 +969,16 @@ final class Panel: NSPanel {
 @MainActor func printSetupReport() {
     print("Blueski setup · local checks only")
     for backend in [Backend.codexCLI, .claudeCode, .antigravity] {
-        let state = CLILocator.binary(for:backend) == nil ? "missing · install the CLI or add it to PATH" : "found · sign-in untested"
+        let state:String
+        if CLILocator.binary(for:backend) != nil {
+            state = "found · sign-in untested"
+        } else if let appPath = CLILocator.installedAppPath(for:backend) {
+            let appName = URL(fileURLWithPath:appPath).lastPathComponent
+            let cliName = backend == .antigravity ? "agy" : "codex"
+            state = "missing · \(appName) found, install the \(cliName) CLI or add it to PATH"
+        } else {
+            state = "missing · install the CLI or add it to PATH"
+        }
         print("\(backend.rawValue) CLI · \(state)")
     }
     let locale = Voice.activeLocaleIdentifier()

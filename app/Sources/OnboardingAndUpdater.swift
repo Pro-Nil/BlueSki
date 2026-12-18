@@ -400,7 +400,7 @@ private struct OnboardingView: View {
                                     Circle().fill(ready ? Color.green : Color.gray.opacity(0.45)).frame(width: 7, height: 7)
                                     Text(b.rawValue).font(.system(size: 12.5, weight: .semibold))
                                     Spacer()
-                                    Text(ready ? (selected ? "Selected ✓" : "Ready") : "Not installed")
+                                    Text(ready ? (selected ? "Selected ✓" : "Ready") : CLILocator.missingStatusLabel(for: b))
                                         .font(.system(size: 11))
                                         .foregroundStyle(selected ? accentSky : .secondary)
                                 }

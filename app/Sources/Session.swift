@@ -1171,6 +1171,26 @@ enum VerificationBadge: String, Equatable, Sendable {
                 status = error.localizedDescription
                 return false
             }
+        case .openScreenRecorder:
+            clear()
+            expanded = false
+            let appURL = URL(fileURLWithPath:"/System/Applications/Utilities/Screenshot.app")
+            if FileManager.default.fileExists(atPath:appURL.path) {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at:appURL, configuration:cfg) { [weak self] _, err in
+                    guard let err else {return}
+                    Task { @MainActor [weak self] in
+                        guard let self else {return}
+                        self.status = "Couldn't open Screen Recording controls: \(err.localizedDescription)"
+                        if !self.expanded {self.flashToast(duration:3.0)}
+                    }
+                }
+                status = "Opened Screen Recording controls (click Record to start). Or say “record screen for 10 seconds”."
+                return true
+            }
+            status = "Screen Recording app not found. Say “record screen for 10 seconds” or press ⌘⇧5."
+            return false
         case .scrollMore:
             guard let prev = lastScroll, ProcessInfo.processInfo.systemUptime - prev.at <= 15 else {
                 status = "Scroll up or down first, then say “a little more”."

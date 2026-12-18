@@ -361,15 +361,40 @@ enum MacTools {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath:"/usr/sbin/screencapture")
                 p.arguments = ["-v", "-V", String(secs), "-x", outURL.path]
-                p.standardOutput = Pipe()
-                p.standardError = Pipe()
+                let errPipe = Pipe()
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = errPipe
+                let errLock = NSLock()
+                var errData = Data()
+                let ioGroup = DispatchGroup()
+                ioGroup.enter()
+                DispatchQueue.global(qos:.utility).async {
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errLock.withLock { errData = data }
+                    ioGroup.leave()
+                }
+                let sem = DispatchSemaphore(value:0)
+                p.terminationHandler = { _ in sem.signal() }
                 do {
                     try p.run()
-                    p.waitUntilExit()
+                    let deadline = DispatchTime.now() + Double(secs) + 15.0
+                    if sem.wait(timeout:deadline) == .timedOut {
+                        let pid = p.processIdentifier
+                        p.terminate()
+                        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now() + 0.5) {
+                            if p.isRunning && pid > 0 { kill(pid, SIGKILL) }
+                        }
+                        cont.resume(throwing:MacToolError.failed("Screen recording timed out after \(secs + 15)s."))
+                        return
+                    }
+                    _ = ioGroup.wait(timeout:.now() + 1.0)
+                    let stderrText = errLock.withLock { String(data:errData, encoding:.utf8) ?? "" }
+                        .trimmingCharacters(in:.whitespacesAndNewlines)
                     if p.terminationStatus == 0 && FileManager.default.fileExists(atPath:outURL.path) {
                         cont.resume(returning:())
                     } else {
-                        cont.resume(throwing:MacToolError.failed("Screen recording failed (status \(p.terminationStatus))."))
+                        let detail = stderrText.isEmpty ? "status \(p.terminationStatus)" : String(stderrText.prefix(160))
+                        cont.resume(throwing:MacToolError.failed("Screen recording failed (\(detail))."))
                     }
                 } catch {
                     cont.resume(throwing:error)

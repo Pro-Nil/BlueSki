@@ -485,13 +485,17 @@ enum LiveVisionPrivacy {
         focusedSubrole:String,
         bundleID:String?,
         appName:String,
-        windowTitle:String
+        windowTitle:String,
+        unleashed:Bool = SafetyGuard.isUnleashed()
     ) -> Decision {
         if privateSession {
             return Decision(allowed:false, reason:"Private session active — live vision paused")
         }
         guard accessibilityTrusted else {
             return Decision(allowed:false, reason:"Accessibility unavailable — live vision paused")
+        }
+        if unleashed {
+            return Decision(allowed:true, reason:"unleashed")
         }
         guard focusedElementKnown else {
             return Decision(allowed:false, reason:"Focused field unknown — live vision paused")

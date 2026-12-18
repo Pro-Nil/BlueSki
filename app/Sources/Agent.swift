@@ -147,8 +147,8 @@ import SwiftUI
                     frame = try await camera.captureWithPreview(countdownSeconds:2, hint:"Hold your diary or item steady")
                 }
                 guard token == generation, !Task.isCancelled else {return}
-                if (provider.backend == .codexCLI || provider.usesGeminiLive) && decide == nil {
-                    runCodexLiveGoal(cameraImage:frame, useGeminiLive:provider.usesGeminiLive)
+                if (provider.backend == .codexCLI || provider.usesLiveMultimodal) && decide == nil {
+                    runCodexLiveGoal(cameraImage:frame, useGeminiLive:provider.usesLiveMultimodal)
                 } else {
                     pendingCameraImage = frame
                     continueGoal()
@@ -163,8 +163,10 @@ import SwiftUI
 
     func beginGoal(_ request:String,launch:Command? = nil) {
         guard provider.ready else {status = AgentError.unavailable.localizedDescription;return}
+        clearPausedGoal()
         help = false; clear();forget();text = "";steps = []
-        var newGoal = Goal(request:request, previous:privateSession ? [] : conversation)
+        ActionJournal.shared.beginTask(command:request, priorBundleID:target?.bundleIdentifier, priorAppName:name)
+        var newGoal = Goal(request:request, previous:privateSession ? [] : conversationMemory.contextItems)
         newGoal.taskContextBlock = privateSession ? "" : taskContext.promptBlock()
         newGoal.reflexApp = name
         newGoal.reflexHost = activeHost
@@ -200,29 +202,42 @@ import SwiftUI
         startPlanner()
     }
 
-    private func startPlanner() {
-        if (provider.backend == .codexCLI || provider.usesGeminiLive) && decide == nil {
-            runCodexLiveGoal(useGeminiLive:provider.usesGeminiLive)
+    func startPlanner() {
+        if (provider.backend == .codexCLI || provider.usesLiveMultimodal) && decide == nil {
+            if provider.usesGeminiLive && !liveAudioActive && ContinuousLoopConfig.supportsLineLoop(provider) && Self.continuousFastLoop {
+                runContinuousGoal()
+            } else {
+                runCodexLiveGoal(useGeminiLive:provider.usesLiveMultimodal)
+            }
+        } else if decide == nil && Self.continuousFastLoop && ContinuousLoopConfig.supportsLineLoop(provider) {
+            runContinuousGoal()
         } else {
             continueGoal()
         }
     }
-    func endGoal(_ message:String,response:String? = nil,remember:Bool = false,badge:VerificationBadge? = nil) {
-        let quiet = quietActions && executionMode.allowsChanges && ReplyPolicy.quietCompletion(
+    func endGoal(_ message:String,response:String? = nil,remember:Bool = false,badge:VerificationBadge? = nil,preservePausedGoal:Bool = false) {
+        let wasPausedQuestion = preservePausedGoal || (goal?.pausedQuestionMode == true)
+        let quiet = !wasPausedQuestion && quietActions && executionMode.allowsChanges && ReplyPolicy.quietCompletion(
             request:goal?.request ?? lastSubmitted,response:response ?? message,badge:badge)
         if remember && !privateSession, let goal {
             conversation.append(String(goal.request.prefix(250))+" → "+String((response ?? message).prefix(300)))
             conversation = Array(conversation.suffix(3))
-            taskContext.recordTurn(request:goal.request, outcome:response ?? message, app:name, host:activeHost)
+            conversationMemory.append(request: goal.request, answer: response ?? message)
+            if !wasPausedQuestion {
+                taskContext.recordTurn(request:goal.request, outcome:response ?? message, app:name, host:activeHost)
+            }
+        }
+        if !wasPausedQuestion {
+            _ = ActionJournal.shared.finishTask()
         }
         pauseVoice()
         verificationState = badge
-        goal = nil;busy = false;status = message;focus = UUID()
+        goal = nil;busy = false;status = wasPausedQuestion && hasPausedGoal ? "\(message) · Paused task kept" : message;focus = UUID()
         if let response {
-            outputTitle = "BLUESKI  ·  "+provider.backend.rawValue.uppercased()
+            outputTitle = wasPausedQuestion ? "BLUESKI  ·  PAUSED Q&A" : ("BLUESKI  ·  "+provider.backend.rawValue.uppercased())
             output = response
             if !quiet {
-                if response.count > 65 {expanded = true} else if !expanded {flashToast(duration:3.2)}
+                if response.count > 65 || wasPausedQuestion {expanded = true} else if !expanded {flashToast(duration:3.2)}
             }
         } else if !expanded {
             flashToast()
@@ -266,7 +281,7 @@ import SwiftUI
         let window:AXUIElement? = trusted ? attr(root,"AXFocusedWindow") : nil
         let field:AXUIElement? = trusted ? attr(root,"AXFocusedUIElement") : nil
         let role:String = field.flatMap{attr($0,"AXRole")} ?? ""
-        let secure = role == "AXSecureTextField" || field.flatMap{attr($0,"AXSubrole") as String?} == "AXSecureTextField"
+        let secure = !unleashed && (role == "AXSecureTextField" || field.flatMap{attr($0,"AXSubrole") as String?} == "AXSecureTextField")
         var view = Observation(app:name, title:window.flatMap{attr($0,"AXTitle")} ?? "", focus:secure ? "secure" : role)
 
         let request = goal?.request ?? ""
@@ -280,8 +295,17 @@ import SwiftUI
         try Task.checkCancellation()
 
         let id = WindowReader.firstWindow(pid)
-        let canSee = visionEnabled && !WindowReader.excluded(app.bundleIdentifier) && !secure && id != nil && CGPreflightScreenCaptureAccess() && (!reading || canShareWindow(app))
+        let canSee = visionEnabled && !WindowReader.excluded(app.bundleIdentifier) && !secure && id != nil && CGPreflightScreenCaptureAccess() && (unleashed || !reading || canShareWindow(app))
+        if !canSee {
+            LiveScreenFeed.shared.setPrivacyPaused(true)
+        }
         var rawImage:CGImage? = canSee && !detailed ? (preCapturedImage ?? cached?.image) : nil
+        var feedGrid:[UInt8]? = nil
+        if canSee && !detailed && rawImage == nil && Session.continuousFastLoop, let wid = id,
+           let feedFrame = LiveScreenFeed.shared.latestFrame(for: pid, windowID: wid, allowSame: true) {
+            rawImage = feedFrame.image
+            feedGrid = feedFrame.grid
+        }
         var ocrItems:[ScreenText] = (canSee && preCapturedImage == nil) ? (cached?.ocr ?? []) : []
         if canSee && rawImage == nil && (allowImage || ocrItems.isEmpty) {
             rawImage = try? await WindowReader.capture(pid, maxEdge:detailed ? 1600 : 800)
@@ -289,7 +313,7 @@ import SwiftUI
         let ocrTask:Task<[ScreenText],Never>? = (canSee && ocrItems.isEmpty && rawImage != nil)
             ? Task.detached(priority:.userInitiated) { [img = rawImage!] in WindowReader.recognizeWithCoords(img,detailed:detailed) }
             : nil
-        let gridTask:Task<[UInt8]?,Never>? = (allowImage && rawImage != nil)
+        let gridTask:Task<[UInt8]?,Never>? = (allowImage && rawImage != nil && feedGrid == nil)
             ? Task.detached(priority:.userInitiated) { [img = rawImage!] in FrameGate.sample(img) }
             : nil
         defer {ocrTask?.cancel(); gridTask?.cancel()}
@@ -299,7 +323,7 @@ import SwiftUI
         let found:[Control] = if let cached {cached.controls} else {await scanTask!.value}
         let page:PageInfo = if let cached {cached.page} else {await pageTask!.value}
         if let ocrTask {ocrItems = await ocrTask.value}
-        let rawGrid:[UInt8]? = if let gridTask {await gridTask.value} else {nil}
+        let rawGrid:[UInt8]? = if let feedGrid {feedGrid} else if let gridTask {await gridTask.value} else {nil}
         try Task.checkCancellation()
         guard app.isActive else {throw AgentError.changed}
 
@@ -314,18 +338,20 @@ import SwiftUI
         view.labels = found.map{$0.label}
         view.controlCoords = found.map{($0.normX,$0.normY)}
         view.screenTexts = ocrItems
+        view.injectionSnippets = ocrItems.filter(\.flaggedInjection).map(\.text)
         if let rawImage, allowImage {
             view.rawImage = rawImage
             view.rawGrid = rawGrid
             view.captureID = id
+            let blocked = self.unleashed ? [] : ocrItems.filter { $0.redactedSecret || $0.flaggedInjection }.map(\.normBox)
             if annotate && !detailed {
                 let boxes = found.prefix(45).enumerated().map { idx, c in
                     MarkBox(index:idx+1, minX:c.normBox.minX, minY:c.normBox.minY, width:c.normBox.width, height:c.normBox.height)
                 }
-                view.image = WindowReader.annotate(rawImage, marks:boxes, showGrid:true)
+                view.image = WindowReader.annotate(rawImage, marks:boxes, showGrid:true, blockedNormRects:blocked)
                 view.annotated = true
             } else {
-                view.image = rawImage
+                view.image = blocked.isEmpty ? rawImage : WindowReader.annotate(rawImage, marks:[], showGrid:false, blockedNormRects:blocked)
             }
         }
         if let pageURL = page.url {
@@ -353,7 +379,10 @@ import SwiftUI
 
         run = Task {
             do {
-                let annotate = !Planner.isPureQuestion(task.request)
+                if Self.continuousFastLoop {
+                    self.refreshLiveScreenFeedIfAllowed()
+                }
+                let annotate = !Planner.isPureQuestion(task.request) && !task.pausedQuestionMode
                 let initial = try? await captureObservation(useCache:true, annotate:annotate, allowImage:cameraImage == nil)
                 guard token == generation, !Task.isCancelled else {return}
                 let observeMs = Int(((ProcessInfo.processInfo.systemUptime - tRunStart) * 1000).rounded())
@@ -361,17 +390,28 @@ import SwiftUI
                 let initView = initial?.view ?? Observation(app:name)
                 let initFound = initial?.found ?? []
                 let initWindow = initial?.window
+                let speechOnsetRef = LiveScreenFeed.shared.consumeSpeechOnset(for:target?.processIdentifier, windowID:initView.captureID)
+                let onsetNote = (speechOnsetRef != nil && speechOnsetRef?.image !== initView.rawImage)
+                    ? "Note: User initiated speech slightly earlier while this window was active; resolve deictic terms against current evidence.\n"
+                    : ""
+                let partialNote = task.partialTypedPrefix.isEmpty
+                    ? ""
+                    : "Partial typing already committed on screen: \"\(task.partialTypedPrefix)\". Only send remaining delta if needed.\n"
 
                 let modePrefix:String
-                switch modeSnapshot {
-                case .guide:
-                    modePrefix = "GUIDE MODE IS ACTIVE: Do NOT click, type, scroll, drag, open apps, or run mutating actions. ONLY answer concisely and optionally draw visual overlays using annotate_circle, annotate_box, annotate_line, annotate_label, or point.\n"
-                case .dryRun:
-                    modePrefix = "DRY-RUN MODE IS ACTIVE: Plan the exact actions you would take; Blueski will preview them visually without modifying the Mac.\n"
-                case .background:
-                    modePrefix = "BACKGROUND MODE IS ACTIVE: Prefer numbered Accessibility clicks (click ID) and typing without relying on cursor focus.\n"
-                case .drive:
-                    modePrefix = ""
+                if task.pausedQuestionMode {
+                    modePrefix = "PAUSED TASK READ-ONLY QUESTION MODE: Answer ONLY the user's question concisely using current screen/app evidence. Do NOT call desktop or files tools.\n"
+                } else {
+                    switch modeSnapshot {
+                    case .guide:
+                        modePrefix = "GUIDE MODE IS ACTIVE: Do NOT click, type, scroll, drag, open apps, or run mutating actions. ONLY answer concisely and optionally draw visual overlays using annotate_circle, annotate_box, annotate_line, annotate_label, or point.\n"
+                    case .dryRun:
+                        modePrefix = "DRY-RUN MODE IS ACTIVE: Plan the exact actions you would take; Blueski will preview them visually without modifying the Mac.\n"
+                    case .background:
+                        modePrefix = "BACKGROUND MODE IS ACTIVE: Prefer numbered Accessibility clicks (click ID) and typing without relying on cursor focus.\n"
+                    case .drive:
+                        modePrefix = ""
+                    }
                 }
                 let cameraPrefix = cameraImage != nil
                     ? "The FIRST attached image is a live un-mirrored photo from the user's Mac camera showing what they are holding (e.g. a diary, notebook, whiteboard, or item). Carefully read EVERY handwritten or printed task/text in this camera photo and execute ALL safe tasks autonomously step-by-step using `desktop` and `files`.\n"
@@ -379,7 +419,7 @@ import SwiftUI
                 let ctxPrefix = task.taskContextBlock.isEmpty ? "" : "Persistent task context:\n\(task.taskContextBlock)\n"
                 let appNoteBlock = AppNotesStore.shared.promptBlock(forBundleID:target?.bundleIdentifier, privateSession:privateSession)
                 let startPrompt = """
-                \(modePrefix)\(cameraPrefix)\(ctxPrefix)User request: \(task.request.prefix(650))\(appNoteBlock)
+                \(modePrefix)\(cameraPrefix)\(onsetNote)\(partialNote)\(ctxPrefix)User request: \(task.request.prefix(650))\(appNoteBlock)
                 \(initView.evidence(maxControls:60))
                 """
                 let modelID = provider.effectiveModel
@@ -544,20 +584,35 @@ import SwiftUI
                             let stepNum = session.goal?.history.count ?? state.round
                             session.status = "Step \(stepNum) · \(note.isEmpty ? move.action : note)"
                             let allowWebTyping = InputTarget.prefersWebAreaTyping(bundleID:session.target?.bundleIdentifier, name:session.name) || idx > 0
-                            let tDispatch = ProcessInfo.processInfo.systemUptime
-                            let ok = await session.perform(command, autoExecute:session.autoRun, allowWebAreaTyping:allowWebTyping,observed:state.view)
-                            state.totalDispatchMs += Int(((ProcessInfo.processInfo.systemUptime - tDispatch) * 1000).rounded())
+                            let stepGate = await session.performWithSafetyGate(
+                                command,
+                                move:move,
+                                userRequest:task.request,
+                                observed:state.view,
+                                allowWebAreaTyping:allowWebTyping,
+                                receiptSeq:stepNum
+                            )
+                            let ok = stepGate.ok
+                            state.totalDispatchMs += stepGate.receipt.dispatchMs
                             state.guardState.noteOwnPointer(CGEvent(source:nil)?.location ?? state.guardState.expectedCursor)
                             state.guardState.noteOwnKeyboard()
                             guard session.generation == token else {
                                 return CodexAppServer.ToolOutcome(success:false, text:"Cancelled.", image:nil)
                             }
-                            if session.pending != nil {
+                            if session.pending != nil || stepGate.receipt.pausedForConfirm {
                                 state.hadApprovalPause = true
                                 state.reflexEligible = false
                                 return CodexAppServer.ToolOutcome(success:false, text:"Paused for user confirmation on sensitive action.", image:nil, done:true)
                             }
                             executedCount = idx + 1
+                            if stepGate.receipt.blockedBySafety {
+                                allSucceeded = false
+                                state.hadFailures = true
+                                state.reflexEligible = false
+                                results.append(stepGate.receipt.receiptLine)
+                                skippedSteps = Array(batchSteps.dropFirst(idx + 1))
+                                break
+                            }
                             if !ok {
                                 allSucceeded = false
                                 state.hadFailures = true
@@ -566,7 +621,7 @@ import SwiftUI
                                 skippedSteps = Array(batchSteps.dropFirst(idx + 1))
                                 break
                             }
-                            results.append(session.status)
+                            results.append(stepGate.receipt.receiptLine)
                             if state.reflexEligible {
                                 switch command {
                                 case .open(let a): state.compiledSteps.append(ReflexStep(kind:"open", value:a))
@@ -624,7 +679,18 @@ import SwiftUI
                         let onlyHUD = !executedSlice.isEmpty && executedSlice.allSatisfy { hudActions.contains($0.action) }
                         let alreadyWaited = (executedCount > 0 && batchSteps[executedCount-1].action == "wait") || onlyHUD
                         if !alreadyWaited, session.visionEnabled, let targetPID = reactionPID {
-                            reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:changedScreen ? 340 : 180, maxEdge:800)
+                            if Session.continuousFastLoop, LiveScreenFeed.shared.isStreaming, LiveScreenFeed.shared.latestSequence > 0, let curBID = session.target?.bundleIdentifier {
+                                LiveScreenFeed.shared.markActionDispatched(quietPeriodMs: ContinuousLoopConfig.defaultQuietPeriodMs)
+                                let seqBefore = LiveScreenFeed.shared.latestSequence
+                                if let settled = await LiveScreenFeed.shared.awaitSettledFrame(pid:targetPID, bundleID:curBID, afterSequence:seqBefore, maxWaitMs:changedScreen ? 220 : 120, maxEdge:800) {
+                                    let changed = settled.sequence > seqBefore
+                                    reaction = (settled.image, changed ? settled.change : nil, LiveScreenFeed.shared.currentTelemetry.lastQuietWaitMs)
+                                } else if changedScreen {
+                                    reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:240, maxEdge:800)
+                                }
+                            } else {
+                                reaction = await FrameGate.waitForReaction(pid:targetPID, beforeImage:state.lastRawImage, beforeGrid:state.lastRawGrid, maxWaitMs:changedScreen ? 260 : 140, maxEdge:800)
+                            }
                         }
                         if let reaction {
                             state.totalSettleMs += reaction.waitMs
@@ -667,11 +733,14 @@ import SwiftUI
                             background:modeSnapshot == .background,
                             dryRun:modeSnapshot == .dryRun
                         )
+                        let partialNote = (session.goal?.partialTypedPrefix.isEmpty == false)
+                            ? "\nPartial typing receipt on screen: \"\(session.goal?.partialTypedPrefix ?? "")\"."
+                            : ""
                         if let updated {
-                            let text = "\(feedback)\n\(updated.view.evidence(maxControls:60))"
+                            let text = "\(feedback)\(partialNote)\n\(updated.view.evidence(maxControls:60))"
                             return CodexAppServer.ToolOutcome(success:allSucceeded, text:text, image:updated.view.image, done:false)
                         }
-                        return CodexAppServer.ToolOutcome(success:allSucceeded, text:feedback, image:nil, done:false)
+                        return CodexAppServer.ToolOutcome(success:allSucceeded, text:feedback + partialNote, image:nil, done:false)
                     }
                     return await runOnMain()
                 }
@@ -702,7 +771,7 @@ import SwiftUI
                         ]
                         let opLower = req.op.lowercased()
                         let mutatingFileOps:Set<String> = ["write_text","copy","move","mkdir","open_file","record","clipboard_write"]
-                        if !session.autoRun && mutatingFileOps.contains(opLower) {
+                        if !session.autoRun && !session.unleashed && mutatingFileOps.contains(opLower) {
                             state.hadApprovalPause = true
                             let targetDesc = req.path.isEmpty ? req.destination : req.path
                             let modeSnap = modeSnapshot.allowsChanges ? session.executionMode : modeSnapshot
@@ -1195,7 +1264,7 @@ import SwiftUI
                         needsStaleReplan = true
                         return false
                     }
-                    pauseVoice()
+        pauseVoice()
                     goal?.lastBeforeView = view
                     goal?.lastBatchExecuted = []
                     goal?.hasUnfinishedTruncation = false
@@ -1383,7 +1452,8 @@ import SwiftUI
                         var parts = URLComponents(string: "https://duckduckgo.com/")
                         parts?.queryItems = [URLQueryItem(name: "q", value: move.argument)]
                         guard let url = parts?.url else { throw AgentError.invalid }
-                        if autoRun {
+                        let amUnleashed = self.unleashed
+                        if autoRun || amUnleashed {
                             guard NSWorkspace.shared.open(url) else { throw AgentError.invalid }
                             endGoal("Opened search for “" + move.argument + "”." + elapsedTag(), remember: true)
                             return .finished
@@ -1418,7 +1488,7 @@ import SwiftUI
                             return .finished
                         }
                         let bundleID = Bundle(url: url)?.bundleIdentifier
-                        guard Planner.isAllowedAppLaunch(requested: requested, bundleID: bundleID, userRequest: task.request) else {
+                        guard Planner.isAllowedAppLaunch(requested: requested, bundleID: bundleID, userRequest: task.request, unleashed: unleashed) else {
                             throw AgentError.invalid
                         }
                     case .visit, .wait:
@@ -1459,7 +1529,7 @@ import SwiftUI
                     goal?.verifiedPostAction = false
                     goal?.lastVerdict = .unavailable
                     let tDispatch = ProcessInfo.processInfo.systemUptime
-                    let ok = await perform(command, autoExecute:autoRun, allowWebAreaTyping:allowWebTyping, observed:view)
+                    let ok = await perform(command, autoExecute:autoRun || unleashed, allowWebAreaTyping:allowWebTyping, observed:view)
                     goal?.totalDispatchMs += Int(((ProcessInfo.processInfo.systemUptime - tDispatch) * 1000).rounded())
                     guard token == generation else { return .finished }
                     if pending != nil {

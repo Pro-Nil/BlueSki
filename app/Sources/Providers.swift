@@ -102,6 +102,20 @@ struct ModelConfig {
         return backend == .gemini || (backend == .openRouter && effectiveModel.lowercased().contains("gemini"))
     }
 
+    static let customWebRTCEndpointKey = "customWebRTCEndpoint"
+
+    var usesOpenAIRealtime:Bool {
+        guard geminiLive, backend == .openAI else {return false}
+        let hasCustomRTC = !(UserDefaults.standard.string(forKey:Self.customWebRTCEndpointKey) ?? "").trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        guard !secret.isEmpty || hasCustomRTC else {return false}
+        let low = effectiveModel.lowercased()
+        return low.contains("realtime") || low.contains("terra") || hasCustomRTC
+    }
+
+    var usesLiveMultimodal:Bool {
+        usesGeminiLive || usesOpenAIRealtime
+    }
+
     /// Persist only non-secret preferences. Never persist API keys.
     func savePreference() {
         UserDefaults.standard.set(backend.rawValue, forKey:"selectedBackend")
@@ -234,8 +248,44 @@ struct ModelConfig {
         return (result["data"] as? [[String:Any]] ?? []).compactMap{$0["id"] as? String}.sorted()
     }
 
-    func payload(system:String,context:String,actions:[String],image:CGImage?) throws -> URLRequest {
-        guard ready, !backend.isSubscriptionCLI, backend != .apple else {throw AgentError.invalid}
+    struct LoopMessage {
+        let role:String
+        let text:String
+        let image:CGImage?
+        init(role:String = "user", text:String, image:CGImage? = nil) {
+            self.role = role; self.text = text; self.image = image
+        }
+    }
+
+    func payload(
+        system:String,
+        context:String,
+        actions:[String],
+        image:CGImage?,
+        fastLoop:Bool = false,
+        promptCacheKey:String? = nil,
+        structuredJSON:Bool = true
+    ) throws -> URLRequest {
+        try conversationPayload(
+            system:system,
+            messages:[LoopMessage(role:"user", text:context, image:image)],
+            actions:actions,
+            fastLoop:fastLoop,
+            promptCacheKey:promptCacheKey,
+            structuredJSON:structuredJSON
+        )
+    }
+
+    func conversationPayload(
+        system:String,
+        messages:[LoopMessage],
+        actions:[String],
+        fastLoop:Bool = true,
+        promptCacheKey:String? = nil,
+        structuredJSON:Bool = false,
+        disableReasoningParam:Bool = false
+    ) throws -> URLRequest {
+        guard ready, !backend.isSubscriptionCLI, backend != .apple, !messages.isEmpty else {throw AgentError.invalid}
         let schema = Self.batchSchema(actions:actions)
 
         if backend == .gemini {
@@ -245,36 +295,49 @@ struct ModelConfig {
                   m.unicodeScalars.allSatisfy({allowed.contains($0)}) else {throw AgentError.invalid}
             var req = try request("models/\(m):generateContent")
             req.httpMethod = "POST"
-            var parts:[[String:Any]] = [["text":context]]
-            if let image, let bytes = WindowReader.jpegData(image, quality:0.80) {
-                parts.append(["inline_data":["mime_type":"image/jpeg","data":bytes.base64EncodedString()]])
+            var contents:[[String:Any]] = []
+            for msg in messages {
+                var parts:[[String:Any]] = [["text":msg.text]]
+                if let image = msg.image, let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.82 : 0.80) {
+                    parts.append(["inline_data":["mime_type":"image/jpeg","data":bytes.base64EncodedString()]])
+                }
+                let gemRole = msg.role == "assistant" ? "model" : "user"
+                contents.append(["role":gemRole, "parts":parts])
             }
-            let geminiSchema:[String:Any] = [
-                "type":"OBJECT",
-                "properties":[
-                    "note":["type":"STRING"],
-                    "steps":[
-                        "type":"ARRAY",
-                        "items":[
-                            "type":"OBJECT",
-                            "properties":[
-                                "action":["type":"STRING","enum":actions],
-                                "argument":["type":"STRING"]
-                            ],
-                            "required":["action","argument"]
+            var genConfig:[String:Any] = ["temperature":0.1]
+            if fastLoop && !disableReasoningParam {
+                if m.lowercased().contains("gemini-3") {
+                    genConfig["thinkingConfig"] = ["thinkingLevel":"minimal"]
+                } else {
+                    genConfig["thinkingConfig"] = ["thinkingBudget":0]
+                }
+            }
+            if structuredJSON {
+                let geminiSchema:[String:Any] = [
+                    "type":"OBJECT",
+                    "properties":[
+                        "note":["type":"STRING"],
+                        "steps":[
+                            "type":"ARRAY",
+                            "items":[
+                                "type":"OBJECT",
+                                "properties":[
+                                    "action":["type":"STRING","enum":actions],
+                                    "argument":["type":"STRING"]
+                                ],
+                                "required":["action","argument"]
+                            ]
                         ]
-                    ]
-                ],
-                "required":["note","steps"]
-            ]
+                    ],
+                    "required":["note","steps"]
+                ]
+                genConfig["responseMimeType"] = "application/json"
+                genConfig["responseSchema"] = geminiSchema
+            }
             let body:[String:Any] = [
                 "system_instruction":["parts":[["text":system]]],
-                "contents":[["role":"user","parts":parts]],
-                "generationConfig":[
-                    "temperature":0.1,
-                    "responseMimeType":"application/json",
-                    "responseSchema":geminiSchema
-                ]
+                "contents":contents,
+                "generationConfig":genConfig
             ]
             req.httpBody = try JSONSerialization.data(withJSONObject:body)
             return req
@@ -284,22 +347,54 @@ struct ModelConfig {
         var req = try request(isResponses ? "responses" : "chat/completions")
         req.httpMethod = "POST"
         let constraint:[String:Any] = ["name":"desktop_plan","strict":true,"schema":schema]
-        var content:[[String:Any]] = [["type":isResponses ? "input_text":"text","text":context]]
-        if let image {
-            guard let bytes = WindowReader.jpegData(image, quality:0.80) else {throw AgentError.invalid}
-            let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
-            if isResponses {content.append(["type":"input_image","image_url":url])}
-            else {content.append(["type":"image_url","image_url":["url":url]])}
-        }
         var body:[String:Any] = ["model":effectiveModel]
         if isResponses {
             body["store"] = false
             body["instructions"] = system
-            body["input"] = [["role":"user","content":content]]
-            body["text"] = ["format":constraint.merging(["type":"json_schema"]){a,_ in a}]
+            var inputItems:[[String:Any]] = []
+            for msg in messages {
+                let isAssistant = msg.role == "assistant"
+                var content:[[String:Any]] = [["type":isAssistant ? "output_text" : "input_text","text":msg.text]]
+                if !isAssistant, let image = msg.image {
+                    guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.82 : 0.80) else {throw AgentError.invalid}
+                    let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
+                    content.append(["type":"input_image","image_url":url])
+                }
+                inputItems.append(["role":isAssistant ? "assistant" : "user","content":content])
+            }
+            body["input"] = inputItems
+            if let cacheKey = promptCacheKey, !cacheKey.isEmpty {
+                body["prompt_cache_key"] = cacheKey
+            }
+            if fastLoop && !disableReasoningParam {
+                body["reasoning"] = ["effort":"none"]
+            }
+            if structuredJSON {
+                body["text"] = ["format":constraint.merging(["type":"json_schema"]){a,_ in a}]
+            }
         } else {
-            body["messages"] = [["role":"system","content":system],["role":"user","content":content]]
-            body["response_format"] = ["type":"json_schema","json_schema":constraint]
+            var chatMsgs:[[String:Any]] = [["role":"system","content":system]]
+            for msg in messages {
+                let isAssistant = msg.role == "assistant"
+                if isAssistant {
+                    chatMsgs.append(["role":"assistant","content":msg.text])
+                } else {
+                    var content:[[String:Any]] = [["type":"text","text":msg.text]]
+                    if let image = msg.image {
+                        guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.82 : 0.80) else {throw AgentError.invalid}
+                        let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
+                        content.append(["type":"image_url","image_url":["url":url]])
+                    }
+                    chatMsgs.append(["role":"user","content":content])
+                }
+            }
+            body["messages"] = chatMsgs
+            if fastLoop && backend == .openRouter && !disableReasoningParam {
+                body["reasoning"] = ["effort":"none","exclude":true]
+            }
+            if structuredJSON {
+                body["response_format"] = ["type":"json_schema","json_schema":constraint]
+            }
         }
         req.httpBody = try JSONSerialization.data(withJSONObject:body)
         return req

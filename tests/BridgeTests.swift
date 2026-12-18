@@ -145,6 +145,70 @@ import AppKit
                 && page["isError"] as? Bool == false
         }.value
         precondition(passed && seen == 8)
+        // Skydive/Mainplane continuous WebSocket + zero-reasoning + prefix-cache protocol verification
+        let wsFrameData = try OpenAIResponsesSocket.buildRequestFrame(
+            model:"gpt-4o",
+            instructions:FastActionDSL.systemPrompt,
+            promptText:"tick 1",
+            imageBase64JPEG:"ZmFrZQ==",
+            previousResponseID:"resp_prev_123",
+            promptCacheKey:"blueski-cache-test",
+            reasoningEffort:"none"
+        )
+        let wsJSON = try JSONSerialization.jsonObject(with:wsFrameData) as! [String:Any]
+        precondition(wsJSON["type"] as? String == "response.create")
+        precondition(wsJSON["store"] as? Bool == false)
+        precondition(wsJSON["previous_response_id"] as? String == "resp_prev_123")
+        precondition(wsJSON["prompt_cache_key"] as? String == "blueski-cache-test")
+        precondition((wsJSON["reasoning"] as? [String:Any])?["effort"] as? String == "none")
+
+        let evDelta = OpenAIResponsesSocket.parseSocketEvent(#"{"type":"response.output_text.delta","delta":"move 500,300\n"}"#)
+        precondition(evDelta.deltaText == "move 500,300\n" && !evDelta.completed)
+        let evDone = OpenAIResponsesSocket.parseSocketEvent(#"{"type":"response.completed","response":{"id":"resp_next_456"}}"#)
+        precondition(evDone.completed && evDone.completedResponseID == "resp_next_456")
+        let evChainErr = OpenAIResponsesSocket.parseSocketEvent(#"{"type":"error","error":{"message":"previous_response_id expired"}}"#)
+        precondition(evChainErr.chainInvalidated)
+        let evEffortErr = OpenAIResponsesSocket.parseSocketEvent(#"{"type":"error","error":{"message":"Unsupported reasoning effort value"}}"#)
+        precondition(evEffortErr.reasoningUnsupported)
+
+        let openFastReq = try open.conversationPayload(
+            system:"sys",
+            messages:[ModelConfig.LoopMessage(role:"user", text:"t1"), ModelConfig.LoopMessage(role:"assistant", text:"move 10,20"), ModelConfig.LoopMessage(role:"user", text:"t2")],
+            actions:FastActionDSL.allLoopActions,
+            fastLoop:true,
+            promptCacheKey:"cache-k",
+            structuredJSON:false
+        )
+        let openFastJSON = try JSONSerialization.jsonObject(with:openFastReq.httpBody!) as! [String:Any]
+        precondition((openFastJSON["reasoning"] as? [String:Any])?["effort"] as? String == "none")
+        precondition(openFastJSON["prompt_cache_key"] as? String == "cache-k")
+        precondition(openFastJSON["text"] == nil)
+
+        let gemFastReq = try gemini.conversationPayload(
+            system:"sys",
+            messages:[ModelConfig.LoopMessage(role:"user", text:"t1")],
+            actions:FastActionDSL.allLoopActions,
+            fastLoop:true,
+            promptCacheKey:nil,
+            structuredJSON:false
+        )
+        let gemFastJSON = try JSONSerialization.jsonObject(with:gemFastReq.httpBody!) as! [String:Any]
+        let gemGen = gemFastJSON["generationConfig"] as? [String:Any]
+        precondition((gemGen?["thinkingConfig"] as? [String:Any])?["thinkingBudget"] as? Int == 0)
+        precondition(gemGen?["responseMimeType"] == nil)
+
+        let routerFastReq = try router.conversationPayload(
+            system:"sys",
+            messages:[ModelConfig.LoopMessage(role:"user", text:"t1")],
+            actions:FastActionDSL.allLoopActions,
+            fastLoop:true,
+            promptCacheKey:nil,
+            structuredJSON:false
+        )
+        let routerFastJSON = try JSONSerialization.jsonObject(with:routerFastReq.httpBody!) as! [String:Any]
+        precondition((routerFastJSON["reasoning"] as? [String:Any])?["effort"] as? String == "none")
+        precondition(routerFastJSON["response_format"] == nil)
+
         print("PASS provider fixtures, key isolation, 15-tool Rust discovery, Swift socket, click_xy, drag, visit, page, deny and allow responses")
     }
 }

@@ -58,7 +58,7 @@ enum CLILocator {
         case .openRouter:
             return ["google/gemini-2.5-flash","google/gemini-3.8-live","anthropic/claude-sonnet-4","openai/gpt-4.1-mini"]
         case .openAI:
-            return ["gpt-4.1-mini","gpt-4.1","gpt-4o-mini"]
+            return ["gpt-realtime","gpt-4.1-mini","gpt-4.1","gpt-4o-mini"]
         case .local,.apple:
             return []
         }
@@ -282,6 +282,10 @@ final class HarnessRuntime: @unchecked Sendable {
         try? FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
         _ = chmod(dir.path, 0o700)
         self.visionDir = dir
+    }
+
+    var isACPSessionWarm:Bool {
+        lock.withLock { agyACPProc?.isRunning == true && !agyACPSessionID.isEmpty && agyACPTurnCount > 0 }
     }
 
     func reset() {
@@ -579,7 +583,8 @@ final class HarnessRuntime: @unchecked Sendable {
         system:String,
         context:String,
         actions:[String],
-        image:CGImage?
+        image:CGImage?,
+        lineDSL:Bool = false
     ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
         guard let bin = CLILocator.binary(for:.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
@@ -612,6 +617,7 @@ final class HarnessRuntime: @unchecked Sendable {
                         actions:actions,
                         image:image,
                         isolateNewSession:false,
+                        lineDSL:lineDSL,
                         onSessionReady: { sid in
                             box.lock.withLock { box.acpSid = sid }
                         },
@@ -648,7 +654,8 @@ final class HarnessRuntime: @unchecked Sendable {
                     context:context,
                     actions:actions,
                     image:image,
-                    requireImageRead:true
+                    requireImageRead:true,
+                    lineDSL:lineDSL
                 )
                 let halted = box.lock.withLock { box.cancelledEarly }
                 if !halted {
@@ -922,10 +929,11 @@ final class HarnessRuntime: @unchecked Sendable {
         actions:[String],
         image:CGImage?,
         isolateNewSession:Bool,
+        lineDSL:Bool = false,
         onSessionReady:(@Sendable (String) -> Void)? = nil,
         onDelta:(@Sendable (String) -> Void)?
     ) async throws -> String {
-        let jpegData:Data? = image.flatMap { WindowReader.jpegData($0, quality:0.68) }
+        let jpegData:Data? = image.flatMap { WindowReader.jpegData($0, quality:0.84) }
         if image != nil && jpegData == nil {
             throw ModelFailure(description:"Could not encode window image for Antigravity.")
         }
@@ -981,17 +989,26 @@ final class HarnessRuntime: @unchecked Sendable {
                         }
 
                         let visionPrompt:String
-                        if jpegData != nil {
+                        if lineDSL {
+                            visionPrompt = jpegData != nil
+                                ? "\nThe live window frame is attached directly in this message (`image/jpeg`, 0..1000 grid + cyan numbered control badges [N] when shown). Do NOT call any tools or read_file. Inspect the attached frame and Numbered controls carefully, and reply IMMEDIATELY using short command lines (`move X,Y`, `click`, `click <ID>`, `click_xy X,Y`, `type ...`, `key ...`, `scroll ...`, `done ...`)."
+                                : "\nDo NOT call any tools or read any files. Use the provided Numbered controls and context to reply immediately with short command lines."
+                        } else if jpegData != nil {
                             visionPrompt = "\nThe current visual image is attached directly in this message (window screenshots include 0..1000 grid lines and cyan numbered badges when annotated). Do NOT call any tools or read_file. Inspect the attached image alongside Active URL, Numbered controls, and Visible screen text @(x,y), and reply IMMEDIATELY with ONLY the raw JSON object."
                         } else {
                             visionPrompt = "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
                         }
 
-                        let formatPrompt = turnNum == 0
-                            ? "Mac agent. No tools or file reads. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
-                            : "\(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
-
-                        let fullPrompt = system + "\nDo not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an attached image is unreadable, report that limitation.\n" + formatPrompt
+                        let formatPrompt:String
+                        let fullPrompt:String
+                        if lineDSL {
+                            fullPrompt = system + visionPrompt + "\n" + context
+                        } else {
+                            formatPrompt = turnNum == 0
+                                ? "Mac agent. No tools or file reads. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
+                                : "\(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
+                            fullPrompt = system + "\nDo not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an attached image is unreadable, report that limitation.\n" + formatPrompt
+                        }
 
                         let params = Self.agyACPPromptParams(
                             sessionID:sid,
@@ -1047,7 +1064,7 @@ final class HarnessRuntime: @unchecked Sendable {
         }
     }
 
-    private func askAntigravityStreamJSON(bin:String, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
+    private func askAntigravityStreamJSON(bin:String, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, lineDSL:Bool = false) async throws -> String {
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
         let imgFile = writeTempJPEG(image)
         if image != nil && imgFile == nil {throw ModelFailure(description:"Could not prepare the window image for Antigravity.")}
@@ -1068,11 +1085,15 @@ final class HarnessRuntime: @unchecked Sendable {
                     do {
                         let (proc, inHandle, outHandle, turnNum, initialBuf) = try self.checkoutAgy(bin:bin, model:chosen)
 
-                        let formatPrompt = turnNum == 0
-                            ? "Mac agent. No tools unless image path given. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
-                            : "Actions: \(actions.joined(separator:",")).\(visionPrompt)\n\(context)"
+                        let formatPrompt = lineDSL
+                            ? "\(visionPrompt)\n\(context)"
+                            : (turnNum == 0
+                                ? "Mac agent. No tools unless image path given. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
+                                : "Actions: \(actions.joined(separator:",")).\(visionPrompt)\n\(context)")
 
-                        let fullPrompt = system + "\nUse only the supplied screenshot file when requested. Do not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an image cannot be read, report that limitation.\n" + formatPrompt
+                        let fullPrompt = lineDSL
+                            ? system + "\nUse the supplied image file when requested.\n" + formatPrompt
+                            : system + "\nUse only the supplied screenshot file when requested. Do not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an image cannot be read, report that limitation.\n" + formatPrompt
                         let payload:[String:Any] = ["event":"user","message":["content":fullPrompt]]
                         var line = try JSONSerialization.data(withJSONObject:payload)
                         line.append(10)

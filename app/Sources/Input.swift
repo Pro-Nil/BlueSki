@@ -1,6 +1,26 @@
 import AppKit
 import ApplicationServices
 
+/// Partial typing receipt returned or attached on interruption so the model knows
+/// the exact prefix already sent on screen and never replays typed text.
+struct PartialTypeResult: Equatable, Sendable {
+    let fullText:String
+    let typedCharacters:Int
+    let completed:Bool
+
+    var typedPrefix:String { String(fullText.prefix(typedCharacters)) }
+    var remainingSuffix:String { String(fullText.dropFirst(typedCharacters)) }
+}
+
+struct InterruptedTypingError: LocalizedError, Sendable {
+    let result:PartialTypeResult
+    let detail:String
+
+    var errorDescription:String? {
+        "Interrupted after typing \(result.typedCharacters)/\(result.fullText.count) chars (\(detail))."
+    }
+}
+
 enum InputFailure: LocalizedError {
     case changed, permission, unsupported, outside, occluded, unavailable, secure, uncertain, userTakeover
     var errorDescription:String? {
@@ -18,15 +38,29 @@ enum InputFailure: LocalizedError {
     }
 }
 
-/// User-takeover protection (inspired by OpenSky input-guard.js): detects if the user physically
-/// grabbed the mouse or started typing during an autonomous multi-step loop so Blueski immediately yields.
+/// User-takeover protection (combining OpenSky input-guard + AnyDive Smart bump settling):
+/// ignores brief table bumps that settle within 225 ms while immediately yielding to large jumps (>= 120 px),
+/// sustained pointer travel (>= 300 ms), physical clicks, or physical typing.
 struct InputGuard: Sendable {
+    enum MovementState: Equatable, Sendable {
+        case clear
+        case settlingBump
+        case takeover
+    }
+
     var expectedCursor:CGPoint
     var tolerance:CGFloat
     var lastOwnActionAt:TimeInterval
+    var jumpLimit:CGFloat = 120
+    var bumpSettleSeconds:TimeInterval = 0.225
+    var sustainedMoveSeconds:TimeInterval = 0.30
+    private var previousSample:CGPoint?
+    private var moveStartedAt:TimeInterval?
+    private var bumpStartedAt:TimeInterval?
 
     init(cursor:CGPoint = CGEvent(source:nil)?.location ?? .zero, tolerance:CGFloat = 14) {
         self.expectedCursor = cursor
+        self.previousSample = cursor
         self.tolerance = tolerance
         self.lastOwnActionAt = ProcessInfo.processInfo.systemUptime
     }
@@ -37,6 +71,9 @@ struct InputGuard: Sendable {
 
     mutating func noteOwnPointer(_ point:CGPoint) {
         expectedCursor = point
+        previousSample = point
+        moveStartedAt = nil
+        bumpStartedAt = nil
         lastOwnActionAt = ProcessInfo.processInfo.systemUptime
     }
 
@@ -44,11 +81,43 @@ struct InputGuard: Sendable {
         lastOwnActionAt = ProcessInfo.processInfo.systemUptime
     }
 
+    mutating func evaluateSmartMovement(current:CGPoint, now:TimeInterval = ProcessInfo.processInfo.systemUptime) -> MovementState {
+        let offset = hypot(current.x - expectedCursor.x, current.y - expectedCursor.y)
+        if offset >= jumpLimit { return .takeover }
+        if offset <= tolerance {
+            if let bumpAt = bumpStartedAt, now - bumpAt >= bumpSettleSeconds {
+                bumpStartedAt = nil
+                moveStartedAt = nil
+                previousSample = expectedCursor
+                return .clear
+            }
+            moveStartedAt = nil
+            previousSample = expectedCursor
+            return bumpStartedAt != nil ? .settlingBump : .clear
+        }
+        let prev = previousSample ?? expectedCursor
+        if hypot(current.x - prev.x, current.y - prev.y) > 2 {
+            previousSample = current
+            moveStartedAt = moveStartedAt ?? now
+            bumpStartedAt = now
+            if let started = moveStartedAt, now - started >= sustainedMoveSeconds {
+                return .takeover
+            }
+        } else if let bumpAt = bumpStartedAt, now - bumpAt >= bumpSettleSeconds {
+            bumpStartedAt = nil
+        }
+        return .settlingBump
+    }
+
     func checkTakeover() throws {
         let nowCursor = CGEvent(source:nil)?.location ?? expectedCursor
         if Self.movedDuringAction(expected:expectedCursor, current:nowCursor, tolerance:tolerance) {
             throw InputFailure.userTakeover
         }
+        try checkPhysicalInputOnly()
+    }
+
+    func checkPhysicalInputOnly() throws {
         if NSEvent.pressedMouseButtons != 0 {
             throw InputFailure.userTakeover
         }
@@ -57,6 +126,25 @@ struct InputGuard: Sendable {
             let sinceKey = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType:.keyDown)
             if sinceKey >= 0 && sinceKey < min(0.25, elapsedSinceOwn - 0.15) {
                 throw InputFailure.userTakeover
+            }
+        }
+    }
+
+    /// Wait cleanly past speech hesitation or brief accidental pointer bumps (< 120 px settling within 225 ms),
+    /// while aborting immediately on real user takeover.
+    mutating func awaitTakeoverOrSettle() async throws {
+        while true {
+            try Task.checkCancellation()
+            try await SpeechHesitationGate.shared.awaitIfHesitating()
+            try checkPhysicalInputOnly()
+            let nowCursor = CGEvent(source:nil)?.location ?? expectedCursor
+            switch evaluateSmartMovement(current:nowCursor) {
+            case .clear:
+                return
+            case .takeover:
+                throw InputFailure.userTakeover
+            case .settlingBump:
+                try await Task.sleep(nanoseconds:18_000_000)
             }
         }
     }
@@ -89,9 +177,9 @@ struct InputTarget: @unchecked Sendable {
     func isSecure(_ item:AXUIElement) -> Bool {
         (attr(item,"AXSubrole") as String?) == "AXSecureTextField" || (attr(item,"AXRole") as String?) == "AXSecureTextField"
     }
-    func editable(allowWebArea:Bool = false) throws -> AXUIElement {
+    func editable(allowWebArea:Bool = false, unleashed:Bool = SafetyGuard.isUnleashed()) throws -> AXUIElement {
         guard let field else {throw InputFailure.unsupported}
-        if isSecure(field) {throw InputFailure.secure}
+        if !unleashed && isSecure(field) {throw InputFailure.secure}
         let role:String = attr(field,"AXRole") ?? ""
         let roleDesc:String = (attr(field,"AXRoleDescription") as String? ?? "").lowercased()
         let allowedRole = ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role)
@@ -110,7 +198,7 @@ struct InputTarget: @unchecked Sendable {
         try validate(fieldRequired:true)
         var item:AXUIElement? = try editable(allowWebArea:true)
         for _ in 0..<24 {
-            guard let node = item, !isSecure(node) else {break}
+            guard let node = item, (SafetyGuard.isUnleashed() || !isSecure(node)) else {break}
             let role:String = attr(node,"AXRole") ?? ""
             if role == "AXWebArea" {return node}
             if ["AXWindow","AXToolbar","AXMenu","AXMenuBar","AXDialog"].contains(role) {break}
@@ -188,7 +276,7 @@ struct InputTarget: @unchecked Sendable {
         if background {
             // Background mode: act via app-targeted AX without moving the real mouse cursor or stealing focus!
             if let el = elementOrDeepest(at:point, in:root) {
-                if isSecure(el) {throw InputFailure.secure}
+                if !SafetyGuard.isUnleashed() && isSecure(el) {throw InputFailure.secure}
                 if button == .left && clicks == 1 {
                     let role:String = attr(el,"AXRole") ?? ""
                     if ["AXTextArea","AXTextField","AXComboBox","AXSearchField"].contains(role) {
@@ -201,12 +289,15 @@ struct InputTarget: @unchecked Sendable {
             for event in events {event.postToPid(pid)}
             return
         }
-        if isOccluded(at:point) {throw InputFailure.occluded}
-        guard contains(point) else {throw InputFailure.outside}
-        var hitEl:AXUIElement?
-        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hitEl) == .success,
-           let hitEl, isSecure(hitEl) {
-            throw InputFailure.secure
+        let unrestricted = SafetyGuard.isUnleashed()
+        if !unrestricted && isOccluded(at:point) {throw InputFailure.occluded}
+        if !unrestricted {
+            guard contains(point) else {throw InputFailure.outside}
+            var hitEl:AXUIElement?
+            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hitEl) == .success,
+               let hitEl, isSecure(hitEl) {
+                throw InputFailure.secure
+            }
         }
         let events = try Events.click(point, button:button.cgButton, clicks:clicks)
         for event in events {
@@ -220,22 +311,56 @@ struct InputTarget: @unchecked Sendable {
         try click(point, button:button, clicks:clicks)
         return point
     }
+    func moveNormalized(_ np:NormalizedPoint) throws -> CGPoint {
+        try validate()
+        guard let bounds = frameOf(window) else {throw InputFailure.changed}
+        let point = np.screenPoint(in:bounds)
+        if !background {
+            if isOccluded(at:point) {throw InputFailure.occluded}
+            guard contains(point) else {throw InputFailure.outside}
+            let event = try Events.move(point)
+            event.post(tap:.cghidEventTap)
+        } else {
+            let event = try Events.move(point)
+            event.postToPid(pid)
+        }
+        return point
+    }
+    func moveNormalizedSmooth(_ np:NormalizedPoint, from currentPointer:CGPoint? = nil, speed:Events.PointerSpeed = .fast) async throws -> CGPoint {
+        try validate()
+        guard let bounds = frameOf(window) else {throw InputFailure.changed}
+        let point = np.screenPoint(in:bounds)
+        if !background && !SafetyGuard.isUnleashed() {
+            if isOccluded(at:point) {throw InputFailure.occluded}
+            guard contains(point) else {throw InputFailure.outside}
+        }
+        let start = currentPointer ?? (CGEvent(source:nil)?.location ?? point)
+        try await Events.smoothMove(from:start, to:point, speed:speed) { event in
+            if background { event.postToPid(pid) } else { event.post(tap:.cghidEventTap) }
+        }
+        return point
+    }
+
     func dragNormalized(from startNP:NormalizedPoint, to endNP:NormalizedPoint, modifiers:[String] = []) async throws -> (CGPoint, CGPoint) {
+        try await SpeechHesitationGate.shared.awaitIfHesitating()
         try validate()
         guard let bounds = frameOf(window) else {throw InputFailure.changed}
         let p1 = startNP.screenPoint(in:bounds)
         let p2 = endNP.screenPoint(in:bounds)
+        let unrestricted = SafetyGuard.isUnleashed()
         if !background {
-            if isOccluded(at:p1) {throw InputFailure.occluded}
-            guard contains(p1), bounds.contains(p2) else {throw InputFailure.outside}
-            var hit1:AXUIElement?, hit2:AXUIElement?
-            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p1.x), Float(p1.y), &hit1) == .success, let hit1, isSecure(hit1) {
-                throw InputFailure.secure
+            if !unrestricted {
+                if isOccluded(at:p1) {throw InputFailure.occluded}
+                guard contains(p1), bounds.contains(p2) else {throw InputFailure.outside}
+                var hit1:AXUIElement?, hit2:AXUIElement?
+                if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p1.x), Float(p1.y), &hit1) == .success, let hit1, isSecure(hit1) {
+                    throw InputFailure.secure
+                }
+                if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p2.x), Float(p2.y), &hit2) == .success, let hit2, isSecure(hit2) {
+                    throw InputFailure.secure
+                }
             }
-            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p2.x), Float(p2.y), &hit2) == .success, let hit2, isSecure(hit2) {
-                throw InputFailure.secure
-            }
-        } else {
+        } else if !unrestricted {
             if let el1 = elementOrDeepest(at:p1, in:root), isSecure(el1) {throw InputFailure.secure}
             if let el2 = elementOrDeepest(at:p2, in:root), isSecure(el2) {throw InputFailure.secure}
         }
@@ -252,7 +377,7 @@ struct InputTarget: @unchecked Sendable {
         if let owner:AXUIElement = attr(control.item,"AXWindow"),!CFEqual(owner,window) {throw InputFailure.changed}
         let role:String = attr(control.item,"AXRole") ?? ""
         if ["AXTextArea","AXTextField","AXComboBox","AXSearchField"].contains(role) {
-            guard !isSecure(control.item) else {throw InputFailure.secure}
+            guard SafetyGuard.isUnleashed() || !isSecure(control.item) else {throw InputFailure.secure}
             if AXUIElementSetAttributeValue(control.item,"AXFocused" as CFString,kCFBooleanTrue) == .success {
                 return "Focused "+control.label+"."
             }
@@ -269,7 +394,7 @@ struct InputTarget: @unchecked Sendable {
         let el = try editable(allowWebArea:allowWebArea)
         var writable:DarwinBoolean = false
         let role:String = attr(el,"AXRole") ?? ""
-        if role != "AXWebArea", !value.contains(where:{$0.isNewline || $0 == "\t"}),
+        if role != "AXWebArea", !value.contains(where:{$0.isNewline || $0 == "\t"}), value.count <= 48,
            AXUIElementIsAttributeSettable(el,"AXSelectedText" as CFString,&writable) == .success && writable.boolValue {
             let beforeVal:String? = attr(el,"AXValue")
             let result = AXUIElementSetAttributeValue(el,"AXSelectedText" as CFString,value as CFString)
@@ -285,9 +410,19 @@ struct InputTarget: @unchecked Sendable {
             }
             guard [.attributeUnsupported,.notImplemented,.illegalArgument].contains(result) else {throw InputFailure.uncertain}
         }
-        try await postStreamingText(value, useShiftReturn:useShiftReturn)
+        _ = try await postStreamingText(value, useShiftReturn:useShiftReturn)
         return "Typed text."
     }
+
+    /// Monitored chunked typing that pauses cleanly on speech onset and reports exact partial characters
+    /// sent (`InterruptedTypingError`) if interrupted mid-string.
+    @discardableResult
+    func typeWithProgress(_ value:String, allowWebArea:Bool = false, useShiftReturn:Bool = false) async throws -> PartialTypeResult {
+        try validate(fieldRequired:true)
+        _ = try editable(allowWebArea:allowWebArea)
+        return try await postStreamingText(value, useShiftReturn:useShiftReturn)
+    }
+
     /// Real-time incremental diff patcher (< 3 ms per word) for live voice dictation & AI token streaming.
     func applyLiveDelta(backspaces:Int, insert:String, allowWebArea:Bool = true, useShiftReturn:Bool = false) async throws {
         guard backspaces > 0 || !insert.isEmpty else {return}
@@ -307,23 +442,39 @@ struct InputTarget: @unchecked Sendable {
             }
         }
         if !insert.isEmpty {
-            try await postStreamingText(insert, useShiftReturn:useShiftReturn)
+            _ = try await postStreamingText(insert, useShiftReturn:useShiftReturn)
         }
     }
-    private func postStreamingText(_ value:String, useShiftReturn:Bool) async throws {
+    @discardableResult
+    private func postStreamingText(_ value:String, useShiftReturn:Bool) async throws -> PartialTypeResult {
         var buffer = ""
         var chunkCount = 0
+        var typedCharacters = 0
+        var guardState = InputGuard()
+
+        func wrapInterrupt(_ error:Error) -> Error {
+            guard typedCharacters > 0, typedCharacters < value.count else { return error }
+            return InterruptedTypingError(
+                result: PartialTypeResult(fullText:value, typedCharacters:typedCharacters, completed:false),
+                detail: error.localizedDescription
+            )
+        }
+
         func flushBuffer() async throws {
             guard !buffer.isEmpty else {return}
             for chunk in Events.chunks(buffer) {
-                try Task.checkCancellation()
-                if chunkCount > 0 && chunkCount % 12 == 0 {
-                    try validate(fieldRequired:true)
-                }
-                try Events.keys(code:0,flags:[],text:chunk).forEach{$0.postToPid(pid)}
-                chunkCount += 1
-                if chunkCount > 1 {
-                    try await Task.sleep(nanoseconds:1_500_000)
+                do {
+                    try await guardState.awaitTakeoverOrSettle()
+                    if chunkCount > 0 && chunkCount % 6 == 0 {
+                        try validate(fieldRequired:true)
+                    }
+                    try Events.keys(code:0,flags:[],text:chunk).forEach{$0.postToPid(pid)}
+                    guardState.noteOwnKeyboard()
+                    typedCharacters += chunk.count
+                    chunkCount += 1
+                    try await Task.sleep(nanoseconds:chunkCount > 1 ? 6_000_000 : 1_500_000)
+                } catch {
+                    throw wrapInterrupt(error)
                 }
             }
             buffer = ""
@@ -332,25 +483,38 @@ struct InputTarget: @unchecked Sendable {
             if char == "\r" {continue}
             if char == "\n" {
                 try await flushBuffer()
-                try Task.checkCancellation()
-                try Events.keys(code:36,flags:useShiftReturn ? .maskShift : []).forEach{$0.postToPid(pid)}
-                try await Task.sleep(nanoseconds:3_000_000)
+                do {
+                    try await guardState.awaitTakeoverOrSettle()
+                    try Events.keys(code:36,flags:useShiftReturn ? .maskShift : []).forEach{$0.postToPid(pid)}
+                    guardState.noteOwnKeyboard()
+                    typedCharacters += 1
+                    try await Task.sleep(nanoseconds:3_000_000)
+                } catch {
+                    throw wrapInterrupt(error)
+                }
             } else if char == "\t" {
                 try await flushBuffer()
-                try Task.checkCancellation()
-                try Events.keys(code:48,flags:[]).forEach{$0.postToPid(pid)}
-                try await Task.sleep(nanoseconds:2_000_000)
+                do {
+                    try await guardState.awaitTakeoverOrSettle()
+                    try Events.keys(code:48,flags:[]).forEach{$0.postToPid(pid)}
+                    guardState.noteOwnKeyboard()
+                    typedCharacters += 1
+                    try await Task.sleep(nanoseconds:2_000_000)
+                } catch {
+                    throw wrapInterrupt(error)
+                }
             } else {
                 buffer.append(char)
             }
         }
         try await flushBuffer()
+        return PartialTypeResult(fullText:value, typedCharacters:typedCharacters, completed:true)
     }
     func shortcut(_ shortcut:Shortcut) throws {
         try validate(fieldRequired:field != nil)
         // A review may stay open while focus changes. Never send a previously
         // unfocused shortcut into a newly focused field or another background window.
-        if field == nil, let current:AXUIElement = attr(root,"AXFocusedUIElement") {
+        if !SafetyGuard.isUnleashed(), field == nil, let current:AXUIElement = attr(root,"AXFocusedUIElement") {
             throw isSecure(current) ? InputFailure.secure : InputFailure.changed
         }
         if background {
@@ -358,6 +522,61 @@ struct InputTarget: @unchecked Sendable {
         }
         try Events.keys(code:shortcut.code,flags:Events.flags(shortcut)).forEach{$0.postToPid(pid)}
     }
+    static func resolveFallbackScrollPoint(
+        cursor:CGPoint,
+        windowFrame:CGRect?,
+        isBrowser:Bool,
+        screens:[(frame:CGRect, visible:CGRect)] = screenFramesTopLeft()
+    ) -> CGPoint? {
+        let headerGuard:CGFloat = isBrowser ? 108 : 42
+        let cursorScreen = screens.first(where:{ $0.frame.contains(cursor) }) ?? screens.first
+        let fallbackTarget:CGPoint? = {
+            if let wf = windowFrame, wf.width >= 80, wf.height >= 80 {
+                let y = wf.height > 160 ? max(wf.minY + headerGuard + 24, wf.midY) : wf.midY
+                return CGPoint(x:wf.midX, y:y)
+            }
+            return cursorScreen.map { CGPoint(x:$0.visible.midX, y:$0.visible.midY) }
+        }()
+        guard let fallbackTarget else { return nil }
+        if let cs = cursorScreen, (!cs.visible.contains(cursor) || cursor.y < cs.frame.minY + 26) {
+            return fallbackTarget
+        }
+        if let wf = windowFrame, wf.height > 140, wf.contains(cursor) {
+            if cursor.y < wf.minY + headerGuard { return fallbackTarget }
+            var el:AXUIElement?
+            if !isBrowser && cursor.y < wf.minY + 108,
+               AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(cursor.x), Float(cursor.y), &el) == .success,
+               let el, let role:String = attr(el, "AXRole"),
+               role == "AXToolbar" || role == "AXTabGroup" {
+                return fallbackTarget
+            }
+            return nil
+        }
+        if let wf = windowFrame, !wf.contains(cursor) {
+            var el:AXUIElement?
+            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(cursor.x), Float(cursor.y), &el) == .success,
+               let el {
+                var owner:pid_t = 0
+                if AXUIElementGetPid(el, &owner) == .success, owner == ProcessInfo.processInfo.processIdentifier {
+                    return fallbackTarget
+                }
+                return nil
+            }
+            return fallbackTarget
+        }
+        return nil
+    }
+
+    static func screenFramesTopLeft() -> [(frame:CGRect, visible:CGRect)] {
+        let screens = NSScreen.screens
+        guard let primaryH = screens.first?.frame.height else { return [] }
+        return screens.map { s in
+            let full = CGRect(x:s.frame.origin.x, y:primaryH - s.frame.origin.y - s.frame.height, width:s.frame.width, height:s.frame.height)
+            let vis = CGRect(x:s.visibleFrame.origin.x, y:primaryH - s.visibleFrame.origin.y - s.visibleFrame.height, width:s.visibleFrame.width, height:s.visibleFrame.height)
+            return (full, vis)
+        }
+    }
+
     func scroll(_ amount:Int, at pointer:CGPoint) throws {
         try validate()
         guard let rect = frameOf(window) else {throw InputFailure.changed}
@@ -369,6 +588,24 @@ struct InputTarget: @unchecked Sendable {
         guard let location = candidates.first(where:contains) else {throw InputFailure.outside}
         let event = try Events.scroll(amount,at:location)
         event.postToPid(pid)
+    }
+
+    func scrollSmooth(
+        totalPixelsY:Int,
+        steps:Int = 6,
+        at pointer:CGPoint,
+        browser:Bool = false
+    ) async throws {
+        try validate()
+        guard let rect = frameOf(window) else {throw InputFailure.changed}
+        let retarget = Self.resolveFallbackScrollPoint(cursor:pointer, windowFrame:rect, isBrowser:browser)
+        let location = retarget ?? ([pointer, CGPoint(x:rect.midX,y:rect.midY), CGPoint(x:rect.midX,y:rect.minY+rect.height*0.75)].first(where:contains))
+        guard let location else {throw InputFailure.outside}
+        let preserve = (retarget != nil)
+        let moveCursor = (retarget != nil)
+        try await Events.scrollSmooth(totalPixelsY:totalPixelsY, steps:steps, at:location, preserveCursor:preserve, moveCursor:moveCursor) { ev in
+            if background || !moveCursor { ev.postToPid(pid) } else { ev.post(tap:.cghidEventTap) }
+        }
     }
 }
 
@@ -405,6 +642,50 @@ enum Events {
         }
         if !chunk.isEmpty {result.append(chunk)}
         return result
+    }
+    enum PointerSpeed: String, Sendable {
+        case fast, balanced, deliberate
+    }
+
+    static func glideDurationMs(distance:CGFloat, speed:PointerSpeed = .balanced) -> Int {
+        guard distance >= 4 else { return 0 }
+        let base:Double
+        switch speed {
+        case .fast: base = 75
+        case .balanced: base = 150
+        case .deliberate: base = 280
+        }
+        let scaled = (base * log2(1.0 + Double(distance) / 32.0)) / log2(1.0 + 600.0 / 32.0)
+        return min(420, max(12, Int(scaled.rounded())))
+    }
+
+    static func smoothMove(
+        from start:CGPoint,
+        to end:CGPoint,
+        speed:PointerSpeed = .balanced,
+        post:(CGEvent) -> Void
+    ) async throws {
+        let dist = hypot(end.x - start.x, end.y - start.y)
+        let ms = glideDurationMs(distance:dist, speed:speed)
+        let frames = max(1, min(20, ms / 10))
+        let stepNs = UInt64(max(4, ms / frames)) * 1_000_000
+        for i in 1...frames {
+            try Task.checkCancellation()
+            try await SpeechHesitationGate.shared.awaitIfHesitating()
+            let u = CGFloat(i) / CGFloat(frames)
+            let t = u * u * (3 - 2 * u)
+            let pt = CGPoint(x:start.x + (end.x - start.x) * t, y:start.y + (end.y - start.y) * t)
+            post(try move(pt))
+            if i < frames { try await Task.sleep(nanoseconds:stepNs) }
+        }
+    }
+
+    static func move(_ point:CGPoint) throws -> CGEvent {
+        guard let event = CGEvent(mouseEventSource:nil, mouseType:.mouseMoved, mouseCursorPosition:point, mouseButton:.left) else {
+            throw InputFailure.unavailable
+        }
+        event.flags = []
+        return event
     }
     static func click(_ point:CGPoint, button:CGMouseButton = .left, clicks:Int = 1) throws -> [CGEvent] {
         let count = max(1, min(clicks, 2))
@@ -494,6 +775,89 @@ enum Events {
         }
         return out
     }
+    /// Trackpad-style ease-out pixel scroll burst (inspired by Benson `scrollSmooth`):
+    /// front-loads motion at millisecond 0 and optionally restores the physical pointer afterwards.
+    static func scrollSmooth(
+        totalPixelsY:Int,
+        steps:Int = 6,
+        stepDelayNs:UInt64 = 10_000_000,
+        at point:CGPoint? = nil,
+        preserveCursor:Bool = true,
+        moveCursor:Bool = true,
+        post:(CGEvent) -> Void
+    ) async throws {
+        guard totalPixelsY != 0 else { return }
+        let savedCursor:CGPoint? = (point != nil && moveCursor && preserveCursor) ? (CGEvent(source:nil)?.location) : nil
+        if let point, moveCursor {
+            post(try move(point))
+            try await Task.sleep(nanoseconds:6_000_000)
+        }
+        defer {
+            if let savedCursor, let restoreEv = try? move(savedCursor) {
+                post(restoreEv)
+            }
+        }
+        let count = max(1, min(14, steps))
+        let denom = Double(count * (count + 1)) / 2.0
+        var remaining = totalPixelsY
+        let targetPt = point ?? (CGEvent(source:nil)?.location ?? .zero)
+        for i in 0..<count {
+            try Task.checkCancellation()
+            let chunk:Int
+            if i == count - 1 {
+                chunk = remaining
+            } else {
+                let weight = Double(count - i) / denom
+                chunk = Int((Double(totalPixelsY) * weight).rounded())
+                remaining -= chunk
+            }
+            if chunk != 0 {
+                // Note `Events.scroll(amount, at:)` negates amount for wheel1; pass negative `chunk` when scrolling down (`chunk > 0`) or raw wheel delta:
+                post(try scroll(chunk, at:targetPt))
+            }
+            if i < count - 1 {
+                try await Task.sleep(nanoseconds:stepDelayNs)
+            }
+        }
+    }
+
+    /// Native macOS hardware/media key event (volume, brightness, play/pause, next/prev) with zero subprocesses.
+    static func postMediaKey(_ keyType:Int32, repeatCount:Int = 1) {
+        let count = max(1, min(repeatCount, 6))
+        for i in 0..<count {
+            let downData1 = (Int(keyType) << 16) | (0xa << 8)
+            let upData1 = (Int(keyType) << 16) | (0xb << 8)
+            if let down = NSEvent.otherEvent(
+                with:.systemDefined,
+                location:.zero,
+                modifierFlags:NSEvent.ModifierFlags(rawValue:0xa00),
+                timestamp:0,
+                windowNumber:0,
+                context:nil,
+                subtype:8,
+                data1:downData1,
+                data2:-1
+            )?.cgEvent {
+                down.post(tap:.cghidEventTap)
+            }
+            usleep(10_000)
+            if let up = NSEvent.otherEvent(
+                with:.systemDefined,
+                location:.zero,
+                modifierFlags:NSEvent.ModifierFlags(rawValue:0xb00),
+                timestamp:0,
+                windowNumber:0,
+                context:nil,
+                subtype:8,
+                data1:upData1,
+                data2:-1
+            )?.cgEvent {
+                up.post(tap:.cghidEventTap)
+            }
+            if i + 1 < count { usleep(14_000) }
+        }
+    }
+
     /// Release all modifier keys cleanly on emergency Double-Esc stop so no modifier stays stuck.
     static func releaseAllModifiers() {
         for code:CGKeyCode in [55, 54, 56, 60, 58, 61, 59, 62] {

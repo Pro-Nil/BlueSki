@@ -320,7 +320,7 @@ final class AgentSocket {
                 return (try await expected.type(request.value, allowWebArea:BrowserContext.isBrowser(bundleID:app.bundleIdentifier, name:self.name)),nil)
             case "blueski_key":
                 guard let key = Shortcut.parse(request.value) else {throw AgentError.invalid}
-                if case .deny = SafetyGuard.evaluate(shortcut:key) {
+                if !self.unleashed, case .deny = SafetyGuard.evaluate(shortcut:key, unleashed:false) {
                     throw InputFailure.secure
                 }
                 try expected.shortcut(key);return ("Shortcut sent.",nil)

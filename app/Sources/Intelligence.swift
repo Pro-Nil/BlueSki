@@ -94,8 +94,11 @@ struct ScreenText: Equatable {
     let normX:Int
     let normY:Int
     let confidence:Float
-    init(text:String, normX:Int, normY:Int, confidence:Float = 1.0) {
-        self.text = text; self.normX = normX; self.normY = normY; self.confidence = confidence
+    let normBox:CGRect
+    let redactedSecret:Bool
+    let flaggedInjection:Bool
+    init(text:String, normX:Int, normY:Int, confidence:Float = 1.0, normBox:CGRect = .zero, redactedSecret:Bool = false, flaggedInjection:Bool = false) {
+        self.text = text; self.normX = normX; self.normY = normY; self.confidence = confidence; self.normBox = normBox; self.redactedSecret = redactedSecret; self.flaggedInjection = flaggedInjection
     }
 
     /// Strips stray leading OCR icon-glyph artifacts (e.g. "ii Settings", "ll Close", "1 Home")
@@ -180,24 +183,37 @@ enum WindowReader {
         guard !lines.isEmpty else {throw ScreenIssue.empty}
         return lines.joined(separator:"\n")
     }
-    /// Fast (~60 ms on Apple Silicon) spatial OCR returning confidence-filtered visible text + normalized 0..1000 coordinates.
-    static func recognizeWithCoords(_ image:CGImage, maxItems:Int = 65, minConfidence:Float = 0.45, detailed:Bool = false) -> [ScreenText] {
+    /// Fast (~60 ms on Apple Silicon) spatial OCR returning confidence-filtered visible text + normalized 0..1000 coordinates,
+    /// scrubbing recognized API keys, JWTs, SSNs, and Luhn credit card numbers inline in the same single pass.
+    static func recognizeWithCoords(_ image:CGImage, maxItems:Int = 65, minConfidence:Float = 0.45, detailed:Bool = false, redactSecrets:Bool = !SafetyGuard.isUnleashed()) -> [ScreenText] {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = detailed ? .accurate : .fast
         request.usesLanguageCorrection = false
+        if !detailed { request.minimumTextHeight = 0.015 }
         guard (try? VNImageRequestHandler(cgImage:image).perform([request])) != nil else {return []}
         var results:[ScreenText] = []
         var seen = Set<String>()
         for obs in request.results ?? [] {
             guard let top = obs.topCandidates(1).first, top.confidence >= minConfidence else {continue}
-            let text = detailed ? top.string.trimmingCharacters(in:.whitespacesAndNewlines) : ScreenText.cleanLabel(top.string)
+            let rawString = top.string
+            let isSecret = redactSecrets && SecretRedactor.containsSecret(rawString)
+            let isInjection = redactSecrets && PromptInjectionScanner.isPromptInjection(rawString)
+            let scrubbedRaw = isSecret ? SecretRedactor.redact(rawString) : rawString
+            let cleanedRaw = isInjection ? "[blocked-injection]" : scrubbedRaw
+            let text = detailed ? cleanedRaw.trimmingCharacters(in:.whitespacesAndNewlines) : ScreenText.cleanLabel(cleanedRaw)
             guard !text.isEmpty else {continue}
             let b = obs.boundingBox
             let nx = min(1000, max(0, Int((b.midX * 1000.0).rounded())))
             let ny = min(1000, max(0, Int(((1.0 - b.midY) * 1000.0).rounded())))
+            let box = CGRect(
+                x: max(0, b.minX * 1000.0 - 4),
+                y: max(0, (1.0 - b.maxY) * 1000.0 - 3),
+                width: min(1000, b.width * 1000.0 + 8),
+                height: min(1000, b.height * 1000.0 + 6)
+            )
             let key = "\(text.lowercased())|\(nx/15)|\(ny/15)"
             guard seen.insert(key).inserted else {continue}
-            results.append(ScreenText(text:String(text.prefix(detailed ? 240 : 48)), normX:nx, normY:ny, confidence:top.confidence))
+            results.append(ScreenText(text:String(text.prefix(detailed ? 240 : 48)), normX:nx, normY:ny, confidence:top.confidence, normBox:box, redactedSecret:isSecret, flaggedInjection:isInjection))
             if results.count >= maxItems {break}
         }
         return results
@@ -207,6 +223,7 @@ enum WindowReader {
     }
     static func firstWindowInfo(_ pid:pid_t) -> (id:CGWindowID, bounds:CGRect, title:String)? {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] else {return nil}
+        var smallFallback:(id:CGWindowID, bounds:CGRect, title:String)? = nil
         for row in rows {
             guard (row[kCGWindowOwnerPID as String] as? pid_t) == pid,
                   (row[kCGWindowLayer as String] as? Int) == 0,
@@ -215,9 +232,14 @@ enum WindowReader {
                   let bounds = CGRect(dictionaryRepresentation:dict),
                   bounds.width > 40, bounds.height > 40 else {continue}
             let title = (row[kCGWindowName as String] as? String) ?? ""
-            return (id, bounds, title)
+            if bounds.width >= 200 && bounds.height >= 140 {
+                return (id, bounds, title)
+            }
+            if smallFallback == nil {
+                smallFallback = (id, bounds, title)
+            }
         }
-        return nil
+        return smallFallback
     }
     static func read(_ pid:pid_t) async throws -> String {
         let image = try await capture(pid,maxEdge:1600)
@@ -259,9 +281,15 @@ enum WindowReader {
         return image
     }
 
-    /// Renders subtle 0..1000 coordinate grid lines + Set-of-Mark numbered badges onto a copy
-    /// of the captured window screenshot so vision models can ground clicks with high accuracy.
-    static func annotate(_ image:CGImage, marks:[MarkBox], showGrid:Bool = true) -> CGImage {
+    /// Renders subtle 0..1000 coordinate grid lines, Set-of-Mark badges, opaque pixel redaction bars for secrets,
+    /// and an optional high-contrast red retry crosshair onto a copy of the captured window image.
+    static func annotate(
+        _ image:CGImage,
+        marks:[MarkBox],
+        showGrid:Bool = true,
+        retryCrosshair:NormalizedPoint? = nil,
+        blockedNormRects:[CGRect] = []
+    ) -> CGImage {
         let w = image.width, h = image.height
         guard w >= 80, h >= 80 else {return image}
         let space = CGColorSpaceCreateDeviceRGB()
@@ -329,6 +357,30 @@ enum WindowReader {
             ctx.setStrokeColor(CGColor(red:0.42,green:0.86,blue:1.0,alpha:0.65))
             ctx.stroke(CGRect(x:rx, y:ry, width:rw, height:rh))
             drawTag(String(m.index), at:CGPoint(x:rx, y:max(1, ry - 2)), bg:NSColor(red:0.46,green:0.88,blue:1.0,alpha:0.92), fg:.black, fontSize:badgeFont)
+        }
+        if !blockedNormRects.isEmpty {
+            ctx.setFillColor(CGColor(red:0.04, green:0.04, blue:0.05, alpha:1.0))
+            for nb in blockedNormRects where nb.width > 0 && nb.height > 0 {
+                let bx = fw * nb.minX / 1000.0
+                let by = fh * nb.minY / 1000.0
+                let bw = fw * nb.width / 1000.0
+                let bh = fh * nb.height / 1000.0
+                ctx.fill(CGRect(x:bx, y:by, width:bw, height:bh))
+            }
+        }
+        if let retryCrosshair {
+            let cx = fw * CGFloat(retryCrosshair.x) / 1000.0
+            let cy = fh * CGFloat(retryCrosshair.y) / 1000.0
+            let radius = max(12.0, min(fw, fh) * 0.018)
+            ctx.setStrokeColor(CGColor(red:1.0, green:0.22, blue:0.22, alpha:0.95))
+            ctx.setLineWidth(2.4)
+            ctx.strokeEllipse(in:CGRect(x:cx - radius, y:cy - radius, width:radius * 2, height:radius * 2))
+            let arm = radius * 1.45
+            ctx.move(to:CGPoint(x:cx - arm, y:cy))
+            ctx.addLine(to:CGPoint(x:cx + arm, y:cy))
+            ctx.move(to:CGPoint(x:cx, y:cy - arm))
+            ctx.addLine(to:CGPoint(x:cx, y:cy + arm))
+            ctx.strokePath()
         }
         ctx.restoreGState()
         return ctx.makeImage() ?? image

@@ -166,6 +166,7 @@ enum SpeechPace:String, CaseIterable {
         let noise = NoiseTracker()
         let watch = MicrophoneAudioWatchBox()
         let escapeBox = SteadyNoiseEscapeBox()
+        var lastOnsetTrigger:TimeInterval = 0
         watch.start()
         node.installTap(onBus:0,bufferSize:1024,format:format) { [weak self] buf,_ in
             route.append(buf)
@@ -175,9 +176,14 @@ enum SpeechPace:String, CaseIterable {
                 if meanSq > threshold {
                     let db = SteadyNoiseEscape.dBFS(meanSquare: Double(meanSq))
                     let floorDb = SteadyNoiseEscape.dBFS(meanSquare: Double(max(1e-7, noise.floor)))
-                    if let escapedDb = escapeBox.update(db: db, floorDb: floorDb, now: ProcessInfo.processInfo.systemUptime) {
+                    let nowUptime = ProcessInfo.processInfo.systemUptime
+                    if let escapedDb = escapeBox.update(db: db, floorDb: floorDb, now: nowUptime) {
                         noise.floor = min(0.01, max(noise.floor, Float(pow(10.0, escapedDb / 10.0))))
                     } else {
+                        if nowUptime - lastOnsetTrigger >= 0.35 {
+                            lastOnsetTrigger = nowUptime
+                            SpeechHesitationGate.shared.noteSpeechOnset(holdMs:140, now:nowUptime)
+                        }
                         DispatchQueue.main.async {if self?.id == token {self?.lastSound = Date()}}
                     }
                 } else {
@@ -292,6 +298,35 @@ enum VoiceTurn {
         while q.hasPrefix("please ") { q = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
         while q.hasSuffix(" please") { q = String(q.dropLast(7)).trimmingCharacters(in: .whitespaces) }
         return abortCommands.contains(q)
+    }
+
+    static func isPauseCommand(_ raw: String) -> Bool {
+        var q = cleanTranscript(raw).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:"))
+        while q.hasPrefix("please ") { q = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
+        while q.hasSuffix(" please") { q = String(q.dropLast(7)).trimmingCharacters(in: .whitespaces) }
+        return ["pause","pause it","pause task","hold on","wait","wait a second","wait a sec","one second","hang on"].contains(q)
+    }
+
+    static func isResumeCommand(_ raw: String) -> Bool {
+        var q = cleanTranscript(raw).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:"))
+        while q.hasPrefix("please ") { q = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
+        while q.hasSuffix(" please") { q = String(q.dropLast(7)).trimmingCharacters(in: .whitespaces) }
+        return ["resume","continue","resume task","keep going","go ahead","carry on"].contains(q)
+    }
+
+    static func isStatusQuestion(_ raw: String) -> Bool {
+        let q = cleanTranscript(raw).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:"))
+        return ["status","progress","what are you doing","how far","how's it going","how is it going","where are we"].contains(q)
+    }
+
+    static func isPausedReadOnlyQuestion(_ raw: String) -> Bool {
+        let q = cleanTranscript(raw).lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return false }
+        let prefixes = [
+            "why ", "what did you", "what is on", "what's on", "what do you see",
+            "how far", "how long", "which ", "where is ", "where's ", "explain ", "summarize "
+        ]
+        return prefixes.contains(where: { q.hasPrefix($0) }) || (q.hasSuffix("?") && !isResumeCommand(q))
     }
 
     private static let abortCommands:Set<String> = [

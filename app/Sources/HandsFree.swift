@@ -16,7 +16,7 @@ import Foundation
         let title:String = attr(window,"AXTitle") ?? ""
         return LiveVisionPrivacy.evaluate(privateSession:privateSession, accessibilityTrusted:true,
             focusedElementKnown:true, focusedRole:role, focusedSubrole:attr(field,"AXSubrole") ?? "",
-            bundleID:app.bundleIdentifier, appName:app.localizedName ?? name, windowTitle:title).allowed
+            bundleID:app.bundleIdentifier, appName:app.localizedName ?? name, windowTitle:title, unleashed:unleashed).allowed
     }
 
     static func liveContinuation(after command:Command, remaining:Int) -> String? {
@@ -37,8 +37,8 @@ import Foundation
         prewarmWindow()
         pushToTalkActive = false
         voice.manualEndOfSpeech = false
-        if provider.usesGeminiLive && Self.nativeRealtimeVoice && !privateSession {
-            if !Self.liveMediaConsentAccepted {
+        if provider.usesLiveMultimodal && Self.nativeRealtimeVoice && !privateSession {
+            if !Self.liveMediaConsentAccepted && !unleashed {
                 let backendName = provider.backend.rawValue
                 let modelName = provider.effectiveModel
                 help = false
@@ -59,14 +59,17 @@ import Foundation
         }
         handsFree = true;help = false;expanded = false;toastVisible = true
         status = "Listening"
+        if Self.continuousFastLoop {
+            refreshLiveScreenFeedIfAllowed()
+        }
         resumeVoice()
     }
 
-    /// True native PCM16 speech-to-speech + 1 fps change-gated live vision session for Gemini Live / OpenRouter Realtime.
-    /// Enforces per-turn cancellation tokens across desktop, files, and camera handlers + fail-closed LiveVisionPrivacy.
+    /// True native PCM16/Opus speech-to-speech + continuous live vision session for Gemini Live & OpenAI Realtime WebRTC/WebSocket.
+    /// Enforces Tier-0 local live scroll interceptors, Two-Tier Safety Gate, immediate per-action receipts, and fail-closed LiveVisionPrivacy.
     func startNativeRealtimeVoice() {
         stopNativeRealtimeVoice()
-        guard provider.usesGeminiLive, !privateSession else {resumeVoice(); return}
+        guard provider.usesLiveMultimodal, !privateSession else {resumeVoice(); return}
         let token = generation
         liveTurnGeneration = UUID()
         let configSnapshot = provider
@@ -91,6 +94,15 @@ import Foundation
                             let clean = VoiceTurn.cleanTranscript(transcript)
                             if !clean.isEmpty {
                                 self.heard = clean
+                                if let parsedScroll = LiveScrollParser.parse(
+                                    from:clean,
+                                    lastDirection:self.lastLiveScrollDirection,
+                                    inScrollFlow:self.isInScrollFlow
+                                ), parsedScroll.isPureScroll,
+                                   self.executionMode.allowsChanges, self.trusted {
+                                    self.enqueueLiveScroll(parsedScroll.steps, chain:self.liveScrollChain)
+                                    return
+                                }
                                 if VoiceTurn.isStopCommand(clean) {
                                     self.liveTurnGeneration = UUID()
                                     self.status = "Stopped."
@@ -150,13 +162,27 @@ import Foundation
                                     let cmd = try Planner.command(move, view:view)
                                     self.status = note.isEmpty ? "Live · \(move.action)…" : note
                                     let allowWeb = InputTarget.prefersWebAreaTyping(bundleID:self.target?.bundleIdentifier, name:self.name) || idx > 0
-                                    let ok = await self.perform(cmd, autoExecute:self.autoRun, allowWebAreaTyping:allowWeb)
+                                    let reqText = self.heard.isEmpty ? self.lastSubmitted : self.heard
+                                    let res = await self.performWithSafetyGate(
+                                        cmd,
+                                        move:move,
+                                        userRequest:reqText,
+                                        observed:view,
+                                        allowWebAreaTyping:allowWeb,
+                                        receiptSeq:idx + 1
+                                    )
+                                    let ok = res.ok
                                     guard self.liveAudioActive, self.generation == token, self.liveTurnGeneration == turnToken, !Task.isCancelled else {
                                         return CodexAppServer.ToolOutcome(success:false, text:"Interrupted.", image:nil)
                                     }
-                                    if self.pending != nil {
+                                    GeminiLiveClient.shared.sendImmediateActionReceipt(res.receipt)
+                                    if self.pending != nil || res.receipt.pausedForConfirm {
                                         GeminiLiveClient.shared.noteToolDenial()
                                         return CodexAppServer.ToolOutcome(success:false, text:"Paused for user confirmation on sensitive action.", image:nil)
+                                    }
+                                    if res.receipt.blockedBySafety {
+                                        GeminiLiveClient.shared.noteToolDenial()
+                                        allOK = false; results.append("BLOCKED: \(res.receipt.summary)"); break
                                     }
                                     if !ok {
                                         if self.status.localizedCaseInsensitiveContains("denied") ||
@@ -166,7 +192,7 @@ import Foundation
                                         }
                                         allOK = false; results.append("Failed: \(self.status)"); break
                                     }
-                                    results.append(self.status)
+                                    results.append(res.receipt.receiptLine)
                                     if let hint = Self.liveContinuation(after:cmd, remaining:steps.count - idx - 1) {
                                         allOK = false
                                         results.append(hint)
@@ -264,8 +290,8 @@ import Foundation
                     return
                 }
 
-                // Stream raw 16 kHz (Google / Interactions) or 24 kHz (OpenRouter) PCM16 microphone audio straight to the WebSocket!
-                let sampleRate:Double = wireMode == .openRouter ? 24_000 : 16_000
+                // Stream raw 16 kHz (Google / Interactions) or 24 kHz (OpenRouter / OpenAI Realtime WebRTC) microphone audio.
+                let sampleRate:Double = (wireMode == .openRouter || wireMode == .openAIRealtime) ? 24_000 : 16_000
                 try RealtimeAudio.shared.startCapture(
                     sampleRate:sampleRate,
                     onStall:{ [weak self] in
@@ -278,16 +304,19 @@ import Foundation
                         }
                     }
                 ) { b64, voiced in
-                    if voiced && (wireMode == .openRouter || wireMode == .interactions || RealtimeAudio.shared.isAgentSpeaking()) {
+                    if voiced && (wireMode == .openRouter || wireMode == .openAIRealtime || wireMode == .interactions || RealtimeAudio.shared.isAgentSpeaking()) {
                         GeminiLiveClient.shared.bargeIn()
                     }
                     GeminiLiveClient.shared.sendLiveAudioChunk(mode:wireMode, base64PCM:b64)
                 }
-                self.status = "Live Audio · listening…"
+                self.status = (wireMode == .openAIRealtime && GeminiLiveClient.shared.isUsingWebRTC)
+                    ? "Live WebRTC (Opus+H.264) · listening…"
+                    : "Live Audio · listening…"
 
-                // Continuous change-gated ~1 fps vision loop with FAIL-CLOSED LiveVisionPrivacy:
-                // Pauses frame transmission whenever Private Session is on, Accessibility is unavailable,
-                // AXFocusedUIElement is unknown/nil, a secure field is focused, or a sensitive app/window is in front.
+                // Continuous change-gated live vision loop with on-device Secret/Injection masking + fail-closed LiveVisionPrivacy.
+                if Self.continuousFastLoop {
+                    self.refreshLiveScreenFeedIfAllowed()
+                }
                 self.liveVideoTask?.cancel()
                 self.liveVideoTask = Task { @MainActor [weak self] in
                     var filter = LiveFrameFilter(threshold:14, minChangedFraction:0.025)
@@ -301,25 +330,37 @@ import Foundation
                                     pausedForPrivacy = false
                                     filter.reset()
                                 }
-                                if let img = try? await WindowReader.capture(app.processIdentifier, maxEdge:720),
+                                let feedImg = windowID.flatMap { LiveScreenFeed.shared.latestFrame(for:app.processIdentifier, windowID:$0, allowSame:true)?.image }
+                                let rawImg:CGImage? = if let feedImg { feedImg } else { try? await WindowReader.capture(app.processIdentifier, maxEdge:720) }
+                                if let img = rawImg,
                                    !Task.isCancelled, self.liveAudioActive, self.generation == token,
                                    self.visionEnabled, self.canShareWindow(app),
                                    WindowReader.firstWindow(app.processIdentifier) == windowID,
                                    filter.shouldSend(img) {
-                                    GeminiLiveClient.shared.sendLiveVideoFrame(mode:wireMode, image:img)
+                                    var outgoing = img
+                                    if !self.unleashed {
+                                        let ocr = await Task.detached(priority:.userInitiated) {
+                                            WindowReader.recognizeWithCoords(img, detailed:false)
+                                        }.value
+                                        let blocked = ocr.filter { $0.redactedSecret || $0.flaggedInjection }.map(\.normBox)
+                                        if !blocked.isEmpty {
+                                            outgoing = WindowReader.annotate(img, marks:[], showGrid:false, blockedNormRects:blocked)
+                                        }
+                                    }
+                                    GeminiLiveClient.shared.sendLiveVideoFrame(mode:wireMode, image:outgoing)
                                 }
                             } else {
                                 if !pausedForPrivacy {
                                     pausedForPrivacy = true
                                     filter.reset()
-                                    if self.status.hasPrefix("Live Audio") {
+                                    if self.status.hasPrefix("Live") {
                                         self.status = "Live Audio · window sharing paused"
                                     }
                                 }
                             }
                         }
                         let inBurst = ProcessInfo.processInfo.systemUptime < self.liveBurstUntil
-                        try? await Task.sleep(nanoseconds:inBurst ? 250_000_000 : 1_000_000_000)
+                        try? await Task.sleep(nanoseconds:inBurst ? 200_000_000 : (GeminiLiveClient.shared.isUsingWebRTC ? 330_000_000 : 1_000_000_000))
                     }
                 }
             } catch {
@@ -349,6 +390,9 @@ import Foundation
         capturedPointerAtRelease = nil
         refresh()
         prewarmWindow()
+        if Self.continuousFastLoop {
+            refreshLiveScreenFeedIfAllowed()
+        }
         pushToTalkActive = true
         voice.manualEndOfSpeech = true
         handsFree = true; help = false; expanded = false; toastVisible = true
@@ -376,6 +420,12 @@ import Foundation
     func pauseVoice() {
         turn = UUID()
         SpeculativeEngine.shared.cancel()
+        speechLoopTask?.cancel()
+        speechLoopTask = nil
+        speechChunkDelta.reset()
+        speechChunkDispatched = false
+        lastSpeechLoopHandledPrefix = ""
+        liveScrollStepCount = 0
         voiceTask?.cancel();voiceTask = nil
         resetLiveDictation()
         voice.stop(); listening = false; heard = ""
@@ -486,8 +536,12 @@ import Foundation
                 guard let self,self.turn == token else {return}
                 self.heard = words
                 if !interrupt {
-                    SpeculativeEngine.shared.onPartialSpeech(words, session:self)
-                    self.handleLiveDictationUpdate(words, token:token)
+                    let pureScrollActive = self.processLiveScrollPartial(words, token:token)
+                    if !pureScrollActive {
+                        SpeculativeEngine.shared.onPartialSpeech(words, session:self)
+                        self.handleLiveDictationUpdate(words, token:token)
+                        self.handleContinuousSpeechChunk(words, token:token)
+                    }
                 }
             },finished:{ [weak self] result in
                 guard let self,self.turn == token else {return}
@@ -495,6 +549,28 @@ import Foundation
                     self.pushToTalkActive = false
                     self.voice.manualEndOfSpeech = false
                     self.handsFree = false
+                }
+                let streamedScrollSteps = !interrupt ? self.liveScrollStepCount : 0
+                let alreadyStreamedAction = !interrupt && self.speechChunkDispatched
+                let activeSpeechTask = self.speechLoopTask
+                if alreadyStreamedAction, case .words(let words) = result {
+                    let gen = self.generation
+                    Task { @MainActor [weak self] in
+                        await activeSpeechTask?.value
+                        guard let self, self.generation == gen else { return }
+                        let tail = self.speechChunkDelta.nextChunk(from: words, forceFlush: true) ?? ""
+                        self.pauseVoice()
+                        if wasPTT { self.handsFree = false }
+                        let cleanTail = VoiceTurn.cleanTranscript(tail)
+                        if !cleanTail.isEmpty {
+                            self.receive(.words(cleanTail), keepListening: !wasPTT)
+                        } else if !wasPTT {
+                            self.resumeVoice()
+                        } else {
+                            self.status = "Done."
+                        }
+                    }
+                    return
                 }
                 let wasStreaming = !interrupt && self.liveDictationActive
                 if wasStreaming, case .words(let words) = result {
@@ -518,6 +594,36 @@ import Foundation
                     return
                 }
                 let pttFinish = wasPTT
+                if !interrupt,
+                   !alreadyStreamedAction,
+                   !self.liveDictationActive,
+                   case .words(let words) = result,
+                   self.pending == nil,
+                   !self.hasPausedGoal,
+                   self.executionMode.allowsChanges,
+                   self.trusted,
+                   let parsedScroll = LiveScrollParser.parse(
+                       from:words,
+                       lastDirection:self.lastLiveScrollDirection,
+                       inScrollFlow:self.isInScrollFlow
+                   ),
+                   parsedScroll.isPureScroll {
+                    let remaining = streamedScrollSteps < parsedScroll.steps.count
+                        ? Array(parsedScroll.steps[streamedScrollSteps...])
+                        : []
+                    self.pauseVoice()
+                    if pttFinish { self.handsFree = false }
+                    if !remaining.isEmpty {
+                        self.enqueueLiveScroll(remaining, chain:self.liveScrollChain)
+                    } else if let dir = parsedScroll.steps.last?.direction ?? self.lastLiveScrollDirection {
+                        self.lastLiveScrollDirection = dir
+                        self.lastLiveScrollAt = ProcessInfo.processInfo.systemUptime
+                        self.status = dir == .up ? "Scrolled up." : "Scrolled down."
+                    }
+                    if !pttFinish { self.resumeVoice() }
+                    else if !self.expanded { self.flashToast(duration:1.4) }
+                    return
+                }
                 self.pauseVoice()
                 if interrupt {
                     guard self.busy,self.goal != nil else {return}
@@ -525,10 +631,25 @@ import Foundation
                     case .words(let words):
                         let action = VoiceTurn.decide(words,waiting:false)
                         if action == .stop || action == .cancel {self.stop("Stopped.");return}
+                        if VoiceTurn.isPauseCommand(words) {
+                            self.pauseTask()
+                            return
+                        }
+                        if VoiceTurn.isStatusQuestion(words) {
+                            let doneCount = self.goal?.actionsCompleted ?? self.goal?.history.count ?? 0
+                            self.status = "Working · \(doneCount) actions completed."
+                            self.resumeVoice(interrupt:true)
+                            return
+                        }
                         if let revised = VoiceTurn.revision(words) {
-                            self.stop("Changing the request…")
+                            let prefix = self.goal?.partialTypedPrefix ?? ""
+                            self.pauseTask("Updating request…")
                             self.handsFree = true
-                            self.submit(revised)
+                            if prefix.isEmpty {
+                                self.steerPausedGoal(revised)
+                            } else {
+                                self.steerPausedGoal(revised + " (Keep/check already typed prefix: \"\(prefix)\")")
+                            }
                             return
                         }
                     case .error: self.handsFree = false;return
@@ -556,6 +677,47 @@ import Foundation
         case .words(let words):
             let waiting = pending != nil
             if quietActions && keepListening && !waiting && ReplyPolicy.isFiller(words) {return}
+            if !waiting && hasPausedGoal {
+                if VoiceTurn.isResumeCommand(words) {
+                    resumePausedGoal()
+                    return
+                }
+                if VoiceTurn.isStatusQuestion(words) {
+                    let count = pausedGoal?.actionsCompleted ?? 0
+                    status = "Paused · \(count) actions completed. Say “continue” or ask a question."
+                    if !expanded {flashToast(duration:2.6)}
+                    return
+                }
+                if VoiceTurn.isStopCommand(words) {
+                    stop("Microphone off.")
+                    return
+                }
+                if VoiceTurn.decide(words, waiting:false) == .cancel {
+                    clearPausedGoal()
+                    status = "Paused task cancelled."
+                    return
+                }
+                if VoiceTurn.isPausedReadOnlyQuestion(words) {
+                    askPausedReadOnlyQuestion(words)
+                    return
+                }
+                steerPausedGoal(words)
+                return
+            }
+            if !waiting && VoiceTurn.isPauseCommand(words) {
+                status = "No active task to pause."
+                return
+            }
+            if !waiting && executionMode.allowsChanges && trusted && !busy && goal == nil,
+               let parsedScroll = LiveScrollParser.parse(
+                   from:words,
+                   lastDirection:lastLiveScrollDirection,
+                   inScrollFlow:isInScrollFlow
+               ),
+               parsedScroll.isPureScroll {
+                enqueueLiveScroll(parsedScroll.steps, chain:liveScrollChain)
+                return
+            }
             switch VoiceTurn.decide(words,waiting:waiting) {
             case .stop:stop("Microphone off.")
             case .cancel:

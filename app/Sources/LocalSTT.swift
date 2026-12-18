@@ -804,6 +804,7 @@ enum EarlySpeechGate {
         let bufState = self.audioState
         bufState.reset()
         let watch = MicrophoneAudioWatchBox()
+        var lastOnsetTrigger:TimeInterval = 0
         watch.start()
         input.installTap(onBus:0, bufferSize:1024, format:hwFormat) { [weak self] buf, _ in
             guard let pcm = PCM16Codec.convert(buf, converter:converter, targetFormat:targetFormat), !pcm.isEmpty else {return}
@@ -812,6 +813,10 @@ enum EarlySpeechGate {
             let (voiced, db, floorDb) = bufState.evaluateEnergy(PCM16Codec.meanSquareFloat(buf), now: nowUptime)
             let activeSpeech = bufState.append(pcm, voiced:voiced, db:db, floorDb:floorDb)
             if activeSpeech {
+                if nowUptime - lastOnsetTrigger >= 0.35 {
+                    lastOnsetTrigger = nowUptime
+                    SpeechHesitationGate.shared.noteSpeechOnset(holdMs:140, now:nowUptime)
+                }
                 DispatchQueue.main.async {
                     if self?.id == token {self?.lastSound = Date()}
                 }

@@ -437,3 +437,37 @@ private final class ArrowOverlayView: NSView {
     }
     return nil
 }
+
+/// Arrange/snap the frontmost app window (Benson-style Tier-0 tiling) cleanly without browser animation lag.
+func arrangeFrontmostWindow(_ layout:WindowTileLayout, visibleBoundsTopLeft:CGRect, app:NSRunningApplication? = NSWorkspace.shared.frontmostApplication) -> Bool {
+    guard let app, let appBundle = app.bundleIdentifier?.lowercased(),
+          appBundle != Bundle.main.bundleIdentifier?.lowercased() else { return false }
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(appEl, 0.25)
+    guard let win:AXUIElement = attr(appEl, kAXFocusedWindowAttribute as String) else { return false }
+    AXUIElementSetMessagingTimeout(win, 0.25)
+
+    let target:CGRect
+    switch layout {
+    case .leftHalf:
+        target = CGRect(x:visibleBoundsTopLeft.minX, y:visibleBoundsTopLeft.minY, width:floor(visibleBoundsTopLeft.width / 2.0), height:visibleBoundsTopLeft.height)
+    case .rightHalf:
+        let halfW = floor(visibleBoundsTopLeft.width / 2.0)
+        target = CGRect(x:visibleBoundsTopLeft.minX + halfW, y:visibleBoundsTopLeft.minY, width:visibleBoundsTopLeft.width - halfW, height:visibleBoundsTopLeft.height)
+    case .maximize:
+        target = visibleBoundsTopLeft
+    }
+
+    var origin = target.origin
+    var size = target.size
+    guard let posVal = AXValueCreate(.cgPoint, &origin), let sizeVal = AXValueCreate(.cgSize, &size) else { return false }
+    let wasEnhanced = (attr(appEl, "AXEnhancedUserInterface") as Bool?) == true
+    if wasEnhanced { _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+    defer {
+        if wasEnhanced { _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) }
+    }
+    let r1 = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+    let r2 = AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sizeVal)
+    _ = AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, posVal)
+    return r1 == .success || r2 == .success
+}

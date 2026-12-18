@@ -25,6 +25,8 @@ import SwiftUI
     @AppStorage("nativeRealtimeVoice") private var nativeRealtimeVoice = false
     @AppStorage("liveMediaConsentAccepted") private var liveMediaConsentAccepted = false
     @AppStorage("strictBlockingVerify") private var strictBlockingVerify = false
+    @AppStorage("continuousFastLoop") private var continuousFastLoop = true
+    @AppStorage("continuousSpeechChunks") private var continuousSpeechChunks = true
 
     @State var config: ModelConfig
     @State private var tab: Tab = .brain
@@ -670,6 +672,17 @@ import SwiftUI
         VStack(alignment: .leading, spacing: 10) {
             card {
                 toggleRow(
+                    "Unleash mode (unrestricted)",
+                    subtitle: "Bypass confirmations, shortcut/URL blocks, Incognito & terminal restrictions",
+                    isOn: Binding(
+                        get: { s.unleashed },
+                        set: { s.setUnleashed($0) }
+                    )
+                )
+
+                hairline()
+
+                toggleRow(
                     "Flying companion",
                     subtitle: "Show the click-through halo gliding to targets during actions",
                     isOn: $flyingCompanionOn
@@ -685,6 +698,22 @@ import SwiftUI
                     "Watch active window",
                     subtitle: "Detect layout changes locally while Drive planning runs",
                     isOn: $windowWatch
+                )
+
+                hairline()
+
+                toggleRow(
+                    "Continuous fast loop",
+                    subtitle: "Stream changed-only frames + instant line commands over a warm socket",
+                    isOn: $continuousFastLoop
+                )
+
+                hairline()
+
+                toggleRow(
+                    "Streaming speech chunks",
+                    subtitle: "Send hands-free phrases mid-sentence to act faster before pauses finish",
+                    isOn: $continuousSpeechChunks
                 )
 
                 hairline()

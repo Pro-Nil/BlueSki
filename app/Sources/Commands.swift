@@ -1,7 +1,7 @@
 import Foundation
 
 enum Command: Equatable {
-    case siteSearch(String,String), visit(Visit), pointer, pointerDouble, pointerRight, clickXY(NormalizedPoint), doubleClickXY(NormalizedPoint), rightClickXY(NormalizedPoint), dragXY(from:NormalizedPoint, to:NormalizedPoint, modifiers:[String] = []), wait(Int), key(Shortcut), pixels(Int), pageScroll(Double), scrollMore, scrollMoreScaled(Double), read, ask(String), search(String), open(String), show, point(String), press(String), type(String), scroll(Int), screenshot(windowOnly:Bool, destination:String?), copyLatestScreenshot(String), moveLatestScreenshot(String), createFolder(name:String, parent:String?), openFolder(String), recordScreen(Int), annotateBox(x:Int, y:Int, w:Int, h:Int, text:String?), annotateCircle(x:Int, y:Int, r:Int, text:String?), annotateLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String?), annotateLabel(x:Int, y:Int, text:String), cameraOpen, cameraTask(String), stop, unknown(String)
+    case siteSearch(String,String), visit(Visit), pointer, pointerDouble, pointerRight, moveXY(NormalizedPoint), moveRel(RelativeMove), clickXY(NormalizedPoint), doubleClickXY(NormalizedPoint), rightClickXY(NormalizedPoint), dragXY(from:NormalizedPoint, to:NormalizedPoint, modifiers:[String] = []), wait(Int), key(Shortcut), mediaKey(keyType:Int32, repeatCount:Int, label:String), tileWindow(WindowTileLayout), copyLink, rewind, pixels(Int), pageScroll(Double), scrollMore, scrollMoreScaled(Double), read, ask(String), search(String), open(String), show, point(String), press(String), type(String), scroll(Int), screenshot(windowOnly:Bool, destination:String?), copyLatestScreenshot(String), moveLatestScreenshot(String), createFolder(name:String, parent:String?), openFolder(String), recordScreen(Int), annotateBox(x:Int, y:Int, w:Int, h:Int, text:String?), annotateCircle(x:Int, y:Int, r:Int, text:String?), annotateLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String?), annotateLabel(x:Int, y:Int, text:String), cameraOpen, cameraTask(String), stop, unknown(String)
 
     /// Parse drag coordinates with optional modifier keys (`"350,300->550,500"`, `"350,300->550,500|shift"`, `"350,300 to 550,500|shift+alt"`).
     static func parseDragSpec(_ raw:String) -> (from:NormalizedPoint, to:NormalizedPoint, modifiers:[String])? {
@@ -227,9 +227,14 @@ enum Command: Equatable {
             ("double-click at ", Command.doubleClickXY),
             ("right click at ", Command.rightClickXY),
             ("right-click at ", Command.rightClickXY),
-            ("click at ", Command.clickXY)
+            ("click at ", Command.clickXY),
+            ("move at ", Command.moveXY),
+            ("move ", Command.moveXY)
         ] where s.hasPrefix(prefix) {
             let coords = String(s.dropFirst(prefix.count))
+            if (prefix == "move at " || prefix == "move "), let rel = RelativeMove.parse(coords) {
+                return .moveRel(rel)
+            }
             if let pt = NormalizedPoint.parse(coords) {return builder(pt)}
         }
         if let rx = try? NSRegularExpression(pattern:#"(?i)^(?:(shift|alt|option|cmd|ctrl)\+)?drag(?:\s+from)?\s+(\d+\s*,\s*\d+)\s+(?:to|->)\s+(\d+\s*,\s*\d+)(?:\s*\|\s*([a-z+, ]+))?$"#),
@@ -310,14 +315,59 @@ enum Command: Equatable {
         }
         if ["stop","stop it","stop now","stop that","stop stop","stop listening","stop blueski","stop blue ski","stop blue sky","microphone off","cancel","cancel it","cancel that","never mind","nevermind","abort","halt","freeze","hide labels","clear labels","clear annotations"].contains(s) { return .stop }
         if ["show","show controls","show numbers","what can i click","scan","show buttons"].contains(s) { return .show }
+        if ["undo all of that","rewind that","undo what you just did","undo everything","rewind last task","undo that task"].contains(s) {
+            return .rewind
+        }
+        if ["copy link","copy url","copy the link","copy the url","copy page url"].contains(s) {
+            return .copyLink
+        }
+        if ["tile left","tile window left","snap left","snap window left","move window left","tile left half","window left half"].contains(s) {
+            return .tileWindow(.leftHalf)
+        }
+        if ["tile right","tile window right","snap right","snap window right","move window right","tile right half","window right half"].contains(s) {
+            return .tileWindow(.rightHalf)
+        }
+        if ["maximize window","maximize this window","fill screen"].contains(s) {
+            return .tileWindow(.maximize)
+        }
+        if ["volume up","turn it up","louder","increase volume"].contains(s) {
+            return .mediaKey(keyType:0, repeatCount:2, label:"Volume up")
+        }
+        if ["volume down","turn it down","quieter","decrease volume"].contains(s) {
+            return .mediaKey(keyType:1, repeatCount:2, label:"Volume down")
+        }
+        if ["mute","mute audio","mute sound","unmute","unmute audio"].contains(s) {
+            return .mediaKey(keyType:7, repeatCount:1, label:"Muted/unmuted audio")
+        }
+        if ["brightness up","brighter","increase brightness","screen brighter"].contains(s) {
+            return .mediaKey(keyType:2, repeatCount:2, label:"Brightness up")
+        }
+        if ["brightness down","dimmer","decrease brightness","dim screen","screen dimmer"].contains(s) {
+            return .mediaKey(keyType:3, repeatCount:2, label:"Brightness down")
+        }
+        if ["pause video","resume video","play video","unpause video","pause music","resume music","play music","pause playback","resume playback","play or pause","play pause"].contains(s) {
+            return .mediaKey(keyType:16, repeatCount:1, label:"Toggled playback")
+        }
+        if ["next track","next song","skip track","skip song"].contains(s) {
+            return .mediaKey(keyType:17, repeatCount:1, label:"Next track")
+        }
+        if ["previous track","previous song","last track","last song"].contains(s) {
+            return .mediaKey(keyType:18, repeatCount:1, label:"Previous track")
+        }
         if s.hasPrefix("label ") {
             let text = String(input.dropFirst(6)).trimmingCharacters(in:.whitespacesAndNewlines)
             if !text.isEmpty { return .annotateLabel(x:500, y:400, text:text) }
         }
         let instantShortcuts:[String:String] = [
             "new tab":"cmd+t","open new tab":"cmd+t","open a new tab":"cmd+t",
-            "close tab":"cmd+w","close this tab":"cmd+w","close the tab":"cmd+w",
-            "reopen tab":"cmd+shift+t","reopen closed tab":"cmd+shift+t","reopen last tab":"cmd+shift+t",
+            "close tab":"cmd+w","close this tab":"cmd+w","close the tab":"cmd+w","close window":"cmd+w","close this window":"cmd+w",
+            "open incognito":"cmd+shift+n","open incognito window":"cmd+shift+n","open incognito tab":"cmd+shift+n",
+            "new incognito":"cmd+shift+n","new incognito window":"cmd+shift+n","incognito":"cmd+shift+n","incognito mode":"cmd+shift+n",
+            "open private window":"cmd+shift+n","new private window":"cmd+shift+n",
+            "reopen tab":"cmd+shift+t","reopen closed tab":"cmd+shift+t","reopen last tab":"cmd+shift+t","undo close tab":"cmd+shift+t",
+            "scroll to top":"cmd+up","top of page":"cmd+up","scroll to bottom":"cmd+down","bottom of page":"cmd+down",
+            "next window":"cmd+`","switch window":"cmd+`","switch app":"cmd+tab","next app":"cmd+tab",
+            "hard refresh":"cmd+shift+r","hard reload":"cmd+shift+r",
             "refresh":"cmd+r","reload":"cmd+r","reload page":"cmd+r","refresh page":"cmd+r","reload this page":"cmd+r","refresh this page":"cmd+r",
             "go back":"cmd+left","navigate back":"cmd+left","previous page":"cmd+left",
             "go forward":"cmd+right","navigate forward":"cmd+right","next page":"cmd+right",
@@ -327,12 +377,17 @@ enum Command: Equatable {
             "redo":"cmd+shift+z","redo that":"cmd+shift+z",
             "select all":"cmd+a",
             "save file":"cmd+s","save document":"cmd+s",
-            "new window":"cmd+n","new note":"cmd+n","new document":"cmd+n","create a new note":"cmd+n","create new note":"cmd+n",
+            "new window":"cmd+n","open new window":"cmd+n","new note":"cmd+n","new document":"cmd+n","create a new note":"cmd+n","create new note":"cmd+n",
             "address bar":"cmd+l","focus address bar":"cmd+l","location bar":"cmd+l",
             "find on page":"cmd+f","search page":"cmd+f",
-            "next tab":"cmd+shift+]","previous tab":"cmd+shift+[","prev tab":"cmd+shift+[",
-            "zoom in":"cmd+=","zoom out":"cmd+-","reset zoom":"cmd+0",
-            "minimize":"cmd+m","minimize window":"cmd+m","hide app":"cmd+h"
+            "find next":"cmd+g","find previous":"cmd+shift+g",
+            "next tab":"cmd+shift+]","switch tab":"cmd+shift+]","previous tab":"cmd+shift+[","prev tab":"cmd+shift+[",
+            "zoom in":"cmd+=","make it bigger":"cmd+=","zoom out":"cmd+-","make it smaller":"cmd+-","reset zoom":"cmd+0","actual size":"cmd+0",
+            "minimize":"cmd+m","minimize window":"cmd+m","minimize this window":"cmd+m","hide app":"cmd+h","hide window":"cmd+h",
+            "press enter":"enter","hit enter":"enter","press escape":"escape",
+            "skip forward":"l","skip 10 seconds":"l","forward 10 seconds":"l",
+            "rewind 10 seconds":"j","back 10 seconds":"j","go back 10 seconds":"j",
+            "toggle captions":"c","captions on":"c","captions off":"c"
         ]
         if let chord = instantShortcuts[s], let key = Shortcut.parse(chord) { return .key(key) }
         if strictInstant {
@@ -648,7 +703,7 @@ func allowedSuggestion(_ value:String) -> Bool {
     let steps = Command.plan(value)
     guard value.count < 300, !value.contains("\n"), steps.count == 1, let step = steps.first else {return false}
     switch step {
-    case .open,.visit,.press,.point,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.type,.scroll,.pixels,.pageScroll,.key,.show,.read,.wait:return true
+    case .open,.visit,.press,.point,.pointer,.pointerDouble,.pointerRight,.moveXY,.moveRel,.clickXY,.doubleClickXY,.rightClickXY,.type,.scroll,.pixels,.pageScroll,.key,.mediaKey,.tileWindow,.copyLink,.rewind,.show,.read,.wait:return true
     default:return false
     }
 }

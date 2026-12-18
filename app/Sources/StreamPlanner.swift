@@ -227,16 +227,10 @@ enum StreamPlanner {
         }
     }
 
-    /// Build a streaming URLRequest for `config` (adds `stream: true` or `?alt=sse`).
-    static func streamingRequest(
-        config: ModelConfig,
-        system: String,
-        context: String,
-        actions: [String],
-        image: CGImage?
-    ) throws -> URLRequest {
-        var req = try config.payload(system: system, context: context, actions: actions, image: image)
-        if config.backend == .gemini {
+    /// Build a streaming URLRequest from a prepared request (adds `stream: true` or `?alt=sse`).
+    static func enableSSE(on baseReq: URLRequest, backend: Backend) throws -> URLRequest {
+        var req = baseReq
+        if backend == .gemini {
             if let u = req.url?.absoluteString.replacingOccurrences(of: ":generateContent", with: ":streamGenerateContent?alt=sse"),
                let newURL = URL(string: u) {
                 req.url = newURL
@@ -251,6 +245,155 @@ enum StreamPlanner {
         }
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         return req
+    }
+
+    /// Build a streaming URLRequest for `config` (adds `stream: true` or `?alt=sse`).
+    static func streamingRequest(
+        config: ModelConfig,
+        system: String,
+        context: String,
+        actions: [String],
+        image: CGImage?
+    ) throws -> URLRequest {
+        let req = try config.payload(system: system, context: context, actions: actions, image: image)
+        return try enableSSE(on: req, backend: config.backend)
+    }
+
+    /// Stream ultra-short Skydive-style line commands (`move`, `click`, `type`, `scroll`, `sleep`, `confirm`, `ink`, `done`, `noop`)
+    /// over persistent WebSocket (OpenAI), HTTP/2 SSE (OpenRouter/Gemini/Local), or warm Antigravity ACP.
+    /// Each command item is passed to `onItem` the instant its newline arrives; return `false` to halt early.
+    @MainActor
+    static func streamFastLoop(
+        config: ModelConfig,
+        system: String,
+        messages: [ModelConfig.LoopMessage],
+        promptCacheKey: String,
+        allowedActions: [String] = FastActionDSL.allLoopActions,
+        onItem: @escaping @MainActor (FastStreamItem) async throws -> Bool
+    ) async throws -> (rawText: String, emitted: Int) {
+        var extractor = StreamingLineActionExtractor(allowedActions: allowedActions)
+        var emittedCount = 0
+        var haltedEarly = false
+
+        @MainActor func processDelta(_ delta: String) async throws -> Bool {
+            let ready = extractor.feed(delta)
+            for item in ready {
+                if item != .noop { emittedCount += 1 }
+                let keepGoing = try await onItem(item)
+                if !keepGoing {
+                    haltedEarly = true
+                    return false
+                }
+            }
+            return true
+        }
+
+        if config.backend == .openAI {
+            let latestText = messages.last?.text ?? ""
+            let latestImg = messages.last?.image
+            let stream = OpenAIResponsesSocket.shared.streamTurn(
+                apiKey: config.secret,
+                model: config.effectiveModel,
+                instructions: system,
+                promptText: latestText,
+                image: latestImg,
+                promptCacheKey: promptCacheKey,
+                preferNoReasoning: true
+            )
+            for try await delta in stream {
+                try Task.checkCancellation()
+                let keepGoing = try await processDelta(delta)
+                if !keepGoing { break }
+            }
+        } else if config.backend == .antigravity {
+            let transcript = HarnessRuntime.shared.isACPSessionWarm
+                ? (messages.last?.text ?? "")
+                : messages.suffix(4).map { "\($0.role.uppercased()): \($0.text)" }.joined(separator: "\n")
+            let latestImg = messages.last(where: { $0.image != nil })?.image
+            let (stream, cancelStream) = try HarnessRuntime.shared.startAntigravityStream(
+                model: config.effectiveModel,
+                system: system,
+                context: transcript,
+                actions: allowedActions,
+                image: latestImg,
+                lineDSL: true
+            )
+            do {
+                for try await delta in stream {
+                    try Task.checkCancellation()
+                    let keepGoing = try await processDelta(delta)
+                    if !keepGoing {
+                        cancelStream()
+                        break
+                    }
+                }
+            } catch {
+                cancelStream()
+                throw error
+            }
+        } else {
+            var disableReasoning = false
+            for attempt in 0..<2 {
+                let rawReq = try config.conversationPayload(
+                    system: system,
+                    messages: messages,
+                    actions: allowedActions,
+                    fastLoop: true,
+                    promptCacheKey: promptCacheKey,
+                    structuredJSON: false,
+                    disableReasoningParam: disableReasoning
+                )
+                let req = try enableSSE(on: rawReq, backend: config.backend)
+                let (bytes, response) = try await ModelConfig.http.bytes(for: req)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if !(200...299).contains(code) {
+                    var errData = Data()
+                    for try await b in bytes {
+                        errData.append(b)
+                        if errData.count >= 512 { break }
+                    }
+                    let bodyText = String(data: errData, encoding: .utf8) ?? ""
+                    let lower = bodyText.lowercased()
+                    if attempt == 0 && !disableReasoning && (code == 400 || code == 422) &&
+                        (lower.contains("thinking") || lower.contains("reasoning") || lower.contains("effort")) {
+                        disableReasoning = true
+                        continue
+                    }
+                    let preview = SecretRedactor.redact(bodyText, extraSecrets: [config.secret])
+                    switch code {
+                    case 401, 403: throw ModelFailure(description: "Check the API key and model access.")
+                    case 429: throw ModelFailure(description: "Rate or usage limit reached. Check the provider account.")
+                    default: throw ModelFailure(description: "Model request failed (HTTP \(code)). \(preview.isEmpty ? "Check model and streaming support." : preview)")
+                    }
+                }
+
+                for try await line in bytes.lines {
+                    try Task.checkCancellation()
+                    guard line.hasPrefix("data:") else { continue }
+                    let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    guard !payload.isEmpty else { continue }
+                    let (delta, done, failed) = extractSSEDelta(backend: config.backend, jsonLine: payload)
+                    if let failed {
+                        throw ModelFailure(description: SecretRedactor.redact(failed, extraSecrets: [config.secret]))
+                    }
+                    if let delta, !delta.isEmpty {
+                        let keepGoing = try await processDelta(delta)
+                        if !keepGoing { break }
+                    }
+                    if haltedEarly || done { break }
+                }
+                break
+            }
+        }
+
+        if !haltedEarly {
+            for item in extractor.finish() {
+                if item != .noop { emittedCount += 1 }
+                let keepGoing = try await onItem(item)
+                if !keepGoing { break }
+            }
+        }
+        return (extractor.fullText, emittedCount)
     }
 
     /// Stream steps from the provider and invoke `onStep(step, index)` immediately as each step completes.

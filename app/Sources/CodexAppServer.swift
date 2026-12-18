@@ -13,6 +13,7 @@ final class CodexAppServer: @unchecked Sendable {
         let id:String
         let hasAudio:Bool
         let hasPriority:Bool
+        let fastestEffort:String
     }
 
     struct ToolOutcome: Sendable {
@@ -270,7 +271,10 @@ final class CodexAppServer: @unchecked Sendable {
             guard modalities.contains("image") else {return nil}
             let tiers = (row["serviceTiers"] as? [[String:Any]]) ?? (row["availableServiceTiers"] as? [[String:Any]]) ?? []
             let hasPriority = tiers.contains {($0["id"] as? String) == "priority"}
-            return ModelInfo(id:id, hasAudio:modalities.contains("audio"), hasPriority:hasPriority)
+            let effortsRaw = row["supportedReasoningEfforts"] as? [[String:Any]] ?? []
+            let efforts = Set(effortsRaw.compactMap { ($0["reasoningEffort"] as? String)?.lowercased() })
+            let fastestEffort = efforts.contains("none") ? "none" : (efforts.contains("minimal") ? "minimal" : "low")
+            return ModelInfo(id:id, hasAudio:modalities.contains("audio"), hasPriority:hasPriority, fastestEffort:fastestEffort)
         }
         lock.withLock {cachedModels = models}
         return models
@@ -360,7 +364,9 @@ final class CodexAppServer: @unchecked Sendable {
                     "-c","model_provider=\"openai\"",
                     "-c","web_search=\"disabled\"",
                     "-c","features.shell_tool=false",
-                    "-c","features.apps=false"
+                    "-c","features.apps=false",
+                    "-c","mcp_servers={}",
+                    "-c","features.plugins=false"
                 ]
                 p.environment = HarnessRuntime.cleanSubprocessEnvironment(scrubAPIKeys:true)
                 p.currentDirectoryURL = FileManager.default.temporaryDirectory
@@ -471,12 +477,12 @@ final class CodexAppServer: @unchecked Sendable {
         } else if let fast = models.first(where:{$0.id == "gpt-6.2-sol"}) ?? models.first {
             chosen = fast
         } else {
-            chosen = ModelInfo(id:requestedModel.isEmpty ? "gpt-6.2-sol" : requestedModel, hasAudio:false, hasPriority:true)
+            chosen = ModelInfo(id:requestedModel.isEmpty ? "gpt-6.2-sol" : requestedModel, hasAudio:false, hasPriority:true, fastestEffort:"minimal")
         }
 
         let cleanPrefs = preferences.trimmingCharacters(in:.whitespacesAndNewlines)
         let existing = lock.withLock { () -> String? in
-            guard let tid = threadID, threadModel == chosen.id, threadPreferences == cleanPrefs, threadTurns < 4 else {return nil}
+            guard let tid = threadID, threadModel == chosen.id, threadPreferences == cleanPrefs, threadTurns < 24 else {return nil}
             return tid
         }
         if let existing {return (existing, chosen)}
@@ -517,10 +523,10 @@ final class CodexAppServer: @unchecked Sendable {
         } else if let fast = models.first(where:{$0.id == "gpt-6.2-sol"}) ?? models.first {
             chosen = fast
         } else {
-            chosen = ModelInfo(id:requestedModel.isEmpty ? "gpt-6.2-sol" : requestedModel, hasAudio:false, hasPriority:true)
+            chosen = ModelInfo(id:requestedModel.isEmpty ? "gpt-6.2-sol" : requestedModel, hasAudio:false, hasPriority:true, fastestEffort:"minimal")
         }
         let existing = lock.withLock { () -> String? in
-            guard let tid = writerThreadID, writerThreadModel == chosen.id, writerTurns < 4 else {return nil}
+            guard let tid = writerThreadID, writerThreadModel == chosen.id, writerTurns < 24 else {return nil}
             return tid
         }
         if let existing {return (existing, chosen)}
@@ -563,7 +569,7 @@ final class CodexAppServer: @unchecked Sendable {
         } else if let fast = models.first(where:{$0.id == "gpt-6.2-sol"}) ?? models.first {
             chosen = fast
         } else {
-            chosen = ModelInfo(id:requestedModel.isEmpty ? "gpt-6.2-sol" : requestedModel, hasAudio:false, hasPriority:true)
+            chosen = ModelInfo(id:requestedModel.isEmpty ? "gpt-6.2-sol" : requestedModel, hasAudio:false, hasPriority:true, fastestEffort:"low")
         }
         let res = try await request(method:"thread/start", params:[
             "model":chosen.id,
@@ -741,7 +747,7 @@ final class CodexAppServer: @unchecked Sendable {
         var params:[String:Any] = [
             "threadId":tid,
             "input":inputItems,
-            "effort":"low"
+            "effort":fastTier ? info.fastestEffort : "low"
         ]
         if fastTier && info.hasPriority {
             params["serviceTierForTurn"] = "priority"
@@ -891,7 +897,7 @@ final class CodexAppServer: @unchecked Sendable {
         var params:[String:Any] = [
             "threadId":tid,
             "input":inputItems,
-            "effort":"low"
+            "effort":fastTier ? info.fastestEffort : "low"
         ]
         if fastTier && info.hasPriority {
             params["serviceTierForTurn"] = "priority"

@@ -74,6 +74,20 @@ enum VerificationBadge: String, Equatable, Sendable {
     var activeReflex:(id:String, intent:String, app:String, host:String)?
     var actionStartTime:TimeInterval = 0
     var firstDispatchMs:Int?
+    var conversationMemory = ConversationMemory()
+    struct PausedGoalSnapshot {
+        let request:String
+        let history:[String]
+        let taskContextBlock:String
+        let appName:String
+        let host:String
+        let actionsCompleted:Int
+        let partialTypedPrefix:String
+        let visualHost:String?
+        let pausedAt:TimeInterval
+    }
+    @Published var hasPausedGoal = false
+    var pausedGoal:PausedGoalSnapshot?
     struct CapturedPointer {
         let point:CGPoint
         let at:TimeInterval
@@ -174,9 +188,22 @@ enum VerificationBadge: String, Equatable, Sendable {
     let camera = CameraController()
     var pendingCameraImage:CGImage?
     let voice:SpeechSource
+    private var persistUnleash = false
+    @Published var unleashed = false {
+        didSet {
+            if persistUnleash {
+                UserDefaults.standard.set(unleashed, forKey:SafetyGuard.unleashKey)
+            }
+        }
+    }
     init(source:SpeechSource? = nil, loadSavedProvider:Bool = false) {
         voice = source ?? CompositeVoice()
         if loadSavedProvider {
+            SpeechHesitationGate.shared.registerOnsetHook {
+                LiveScreenFeed.shared.captureSpeechOnset()
+            }
+            persistUnleash = true
+            unleashed = SafetyGuard.isUnleashed()
             let saved = ModelConfig.loadSaved()
             provider = saved
             if UserDefaults.standard.string(forKey:"selectedBackend") == nil {
@@ -196,11 +223,46 @@ enum VerificationBadge: String, Equatable, Sendable {
         }
     }
     @Published var handsFree = false
+
+    func setUnleashed(_ on:Bool) {
+        guard unleashed != on else {return}
+        unleashed = on
+        windowCache = nil
+        if on {
+            autoRun = true
+            status = "Unleash ON · full unrestricted access (no confirmations or blocks)."
+            refreshLiveScreenFeedIfAllowed()
+            if pending != nil {
+                confirm()
+            }
+        } else {
+            status = "Unleash OFF · safety confirmations & blocks restored."
+            refreshLiveScreenFeedIfAllowed()
+        }
+    }
+
+    func toggleUnleash() {
+        setUnleashed(!unleashed)
+    }
     @Published var liveAudioActive = false
     @Published var verificationState:VerificationBadge?
     @Published var heard = ""
     var voiceTask:Task<Void,Never>?
     var liveVideoTask:Task<Void,Never>?
+    var speechLoopTask:Task<Void,Never>?
+    var speechChunkDelta = SpeechChunkDelta()
+    var speechChunkDispatched = false
+    var lastSpeechLoopHandledPrefix = ""
+    var liveScrollChain = 0
+    var lastLiveScrollDirection:LiveScrollDirection?
+    var lastLiveScrollAt:TimeInterval = 0
+    var liveScrollStepCount = 0
+    var liveScrollPendingSteps:[LiveScrollStep] = []
+    var liveScrollTask:Task<Void,Never>?
+    var isInScrollFlow:Bool {
+        lastLiveScrollAt > 0 && (ProcessInfo.processInfo.systemUptime - lastLiveScrollAt <= 10.0)
+    }
+    var sessionSpeechKey = UUID().uuidString
     var lastInterruptMs:Int = 0
     var turn = UUID()
     var liveTurnGeneration = UUID()
@@ -278,6 +340,19 @@ enum VerificationBadge: String, Equatable, Sendable {
         }
         SpeculativeEngine.shared.cancel()
         prewarmTask?.cancel(); prewarmTask = nil
+        speechLoopTask?.cancel(); speechLoopTask = nil
+        speechChunkDelta.reset()
+        speechChunkDispatched = false
+        lastSpeechLoopHandledPrefix = ""
+        sessionSpeechKey = UUID().uuidString
+        liveScrollChain &+= 1
+        liveScrollTask?.cancel(); liveScrollTask = nil
+        liveScrollPendingSteps.removeAll()
+        lastLiveScrollDirection = nil
+        lastLiveScrollAt = 0
+        liveScrollStepCount = 0
+        LiveScreenFeed.shared.stop()
+        OpenAIResponsesSocket.shared.close()
         stopNativeRealtimeVoice()
         HarnessRuntime.shared.cancelActive()
         GeminiLiveClient.shared.cancelActiveTurn()
@@ -290,12 +365,116 @@ enum VerificationBadge: String, Equatable, Sendable {
         verificationState = nil
         lastCompletedVerifyToken = UUID()
         liveTurnGeneration = UUID()
-        goal = nil;conversation = [];taskContext.clear();generation = UUID(); run?.cancel(); run = nil; steps = []; pending = nil; approval = ""
+        goal = nil;conversation = [];conversationMemory.clear();clearPausedGoal();taskContext.clear();SpeechHesitationGate.shared.clear();generation = UUID(); run?.cancel(); run = nil; steps = []; pending = nil; approval = ""
         busy = false; ownLaunch = false; handsFree = false; pushToTalkActive = false; voice.manualEndOfSpeech = false; pauseVoice(); clear(); forget(); restorePanel(); status = message; focus = UUID()
         if wasActive {
             lastInterruptMs = Int(((ProcessInfo.processInfo.systemUptime - tCancel) * 1000).rounded())
         }
         if !expanded {flashToast(duration:1.6)}
+    }
+
+    func clearPausedGoal() {
+        pausedGoal = nil
+        hasPausedGoal = false
+    }
+
+    func pauseTask(_ reason:String? = nil) {
+        guard busy || goal != nil else {
+            if !hasPausedGoal { status = "No active task to pause." }
+            return
+        }
+        let keepListening = handsFree
+        if let g = goal {
+            pausedGoal = PausedGoalSnapshot(
+                request: g.request,
+                history: g.history,
+                taskContextBlock: g.taskContextBlock,
+                appName: name,
+                host: activeHost,
+                actionsCompleted: g.actionsCompleted > 0 ? g.actionsCompleted : g.history.count,
+                partialTypedPrefix: g.partialTypedPrefix,
+                visualHost: g.visualHost,
+                pausedAt: ProcessInfo.processInfo.systemUptime
+            )
+            hasPausedGoal = true
+        }
+        SpeechHesitationGate.shared.clear()
+        SpeculativeEngine.shared.cancel()
+        speechLoopTask?.cancel(); speechLoopTask = nil
+        HarnessRuntime.shared.cancelActive()
+        GeminiLiveClient.shared.cancelActiveTurn()
+        OpenAIResponsesSocket.shared.close()
+        confirmPill.dismiss()
+        companion.hide()
+        generation = UUID()
+        run?.cancel(); run = nil
+        steps = []; pending = nil; approval = ""
+        goal = nil; busy = false; ownLaunch = false
+        clear(); restorePanel()
+        let doneCount = pausedGoal?.actionsCompleted ?? 0
+        let msg = reason ?? (doneCount > 0 ? "Paused · \(doneCount) actions done. Say “continue” or ask a question." : "Paused · Say “continue” or ask a question.")
+        status = msg
+        focus = UUID()
+        if !expanded {flashToast(duration:2.6)}
+        if keepListening && handsFree { resumeVoice() }
+    }
+
+    func resumePausedGoal() {
+        guard let snap = pausedGoal, !busy else {
+            status = "No paused task to resume."
+            return
+        }
+        clearPausedGoal()
+        guard provider.ready else {status = AgentError.unavailable.localizedDescription; return}
+        help = false; clear(); forget(); text = ""; steps = []
+        var resumed = Goal(request: snap.request, previous: privateSession ? [] : conversationMemory.contextItems)
+        resumed.history = snap.history
+        resumed.actionsCompleted = snap.actionsCompleted
+        resumed.taskContextBlock = snap.taskContextBlock
+        resumed.visualHost = snap.visualHost
+        resumed.partialTypedPrefix = snap.partialTypedPrefix
+        resumed.reflexEligible = false
+        resumed.recoveryHint = "Resuming paused task after \(snap.actionsCompleted) completed actions. Continue ONLY remaining steps; never replay completed actions."
+        if !snap.partialTypedPrefix.isEmpty {
+            resumed.recoveryHint += " Partial typed prefix already on screen: \"\(snap.partialTypedPrefix)\"."
+        }
+        goal = resumed
+        if autoRun {expanded = false; toastVisible = true}
+        startPlanner()
+    }
+
+    func askPausedReadOnlyQuestion(_ questionText:String) {
+        guard let snap = pausedGoal, !busy, provider.ready else {return}
+        help = false; clear(); text = ""; steps = []
+        var askGoal = Goal(request: questionText, previous: privateSession ? [] : conversationMemory.contextItems)
+        askGoal.pausedQuestionMode = true
+        askGoal.pausedGoalSummary = "\(snap.request) (completed actions: \(snap.actionsCompleted)\(snap.partialTypedPrefix.isEmpty ? "" : ", partial typed: \"\(snap.partialTypedPrefix)\""))"
+        askGoal.history = snap.history
+        askGoal.reflexEligible = false
+        goal = askGoal
+        startPlanner()
+    }
+
+    func steerPausedGoal(_ updateText:String) {
+        guard let snap = pausedGoal, !busy else {
+            submit(updateText)
+            return
+        }
+        clearPausedGoal()
+        guard provider.ready else {status = AgentError.unavailable.localizedDescription; return}
+        let combinedRequest = snap.request + "\nUser update: " + updateText
+        help = false; clear(); forget(); text = ""; steps = []
+        var steered = Goal(request: combinedRequest, previous: privateSession ? [] : conversationMemory.contextItems)
+        steered.history = snap.history
+        steered.actionsCompleted = snap.actionsCompleted
+        steered.taskContextBlock = snap.taskContextBlock
+        steered.visualHost = snap.visualHost
+        steered.partialTypedPrefix = snap.partialTypedPrefix
+        steered.reflexEligible = false
+        steered.recoveryHint = "Apply the user's update from current progress (\(snap.actionsCompleted) completed). Never replay completed steps."
+        goal = steered
+        if autoRun {expanded = false; toastVisible = true}
+        startPlanner()
     }
     func emergencyStop() {
         Events.releaseAllModifiers()
@@ -332,9 +511,22 @@ enum VerificationBadge: String, Equatable, Sendable {
             async let foundPage = Task.detached(priority:.utility) {BrowserContext.inspect(app:app, window:window)}.value
             var foundOCR:[ScreenText] = []
             var foundImage:CGImage? = nil
-            if canCapture, let img = try? await WindowReader.capture(pid, maxEdge:800) {
-                foundImage = img
-                foundOCR = await Task.detached(priority:.utility) {WindowReader.recognizeWithCoords(img)}.value
+            if canCapture {
+                if Self.continuousFastLoop {
+                    LiveScreenFeed.shared.setPrivacyPaused(false)
+                    if !LiveScreenFeed.shared.isStreaming {
+                        await LiveScreenFeed.shared.start(pid:pid, bundleID:app.bundleIdentifier, maxEdge:1560, fps:12)
+                    }
+                    if let wid = winID, let fed = LiveScreenFeed.shared.latestFrame(for:pid, windowID:wid, allowSame:true) {
+                        foundImage = fed.image
+                    }
+                }
+                if foundImage == nil {
+                    foundImage = try? await WindowReader.capture(pid, maxEdge:800)
+                }
+                if let img = foundImage {
+                    foundOCR = await Task.detached(priority:.utility) {WindowReader.recognizeWithCoords(img)}.value
+                }
             }
             let cList = await foundControls
             let pInfo = await foundPage
@@ -389,6 +581,7 @@ enum VerificationBadge: String, Equatable, Sendable {
         if handsFree {pauseVoice()}
         defer {resumeVoice()}
         guard !busy && pending == nil && channel == nil && !settingsOpen else {return}
+        SpeechHesitationGate.shared.clear()
         // An older verification must never announce itself over the next command.
         lastCompletedVerifyToken = UUID()
         toastTask?.cancel()
@@ -398,6 +591,31 @@ enum VerificationBadge: String, Equatable, Sendable {
         let live = handsFree
         refresh()
         if live && !handsFree {return}
+        if hasPausedGoal {
+            let low = value.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+            if VoiceTurn.isStopCommand(low) || ["cancel","cancel task","discard"].contains(low) {
+                clearPausedGoal()
+                status = "Paused task cancelled."
+                return
+            }
+            if VoiceTurn.isResumeCommand(low) {
+                resumePausedGoal()
+                return
+            }
+            if VoiceTurn.isStatusQuestion(low) {
+                let doneCount = pausedGoal?.actionsCompleted ?? 0
+                status = "Paused · \(doneCount) actions completed. Say “continue” or ask a question."
+                return
+            }
+            if VoiceTurn.isPausedReadOnlyQuestion(low) {
+                askPausedReadOnlyQuestion(value)
+                return
+            }
+            if let revised = VoiceTurn.revision(value) {
+                steerPausedGoal(revised)
+                return
+            }
+        }
         if let source = LiveIntent.source(value,previewOpen:camera.isOpen,activeApp:name) {
             startLiveTask(value, source:source)
             return
@@ -405,11 +623,12 @@ enum VerificationBadge: String, Equatable, Sendable {
         pointer = consumeEffectivePointer()
         actionStartTime = ProcessInfo.processInfo.systemUptime
         lastSubmitted = value
+        ActionJournal.shared.beginTask(command:value, priorBundleID:target?.bundleIdentifier, priorAppName:name)
         // Check explicit user-authored Saved Routines BEFORE any LLM call (runtime params are never persisted or sent to providers).
         do {
             if let routineMatch = try RoutineStore.shared.resolve(input:value, currentHost:self.liveBrowserHost()) {
                 let needsAX = routineMatch.commands.contains { step in
-                    switch step {case .siteSearch,.show,.point,.press,.key,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.dragXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
+                    switch step {case .siteSearch,.show,.point,.press,.key,.tileWindow,.copyLink,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.dragXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
                 }
                 if needsAX && !trusted && executionMode.allowsChanges {
                     status = "Desktop access is off. Enable Blueski to run routine “\(routineMatch.routine.name)”."
@@ -479,7 +698,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                let reflex = ReflexEngine.shared.match(intent:value, app:name, host:currentHost ?? ""),
                let replaySteps = ReflexEngine.commands(from:reflex) {
                 let needsAX = replaySteps.contains { step in
-                    switch step {case .siteSearch,.show,.point,.press,.key,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
+                    switch step {case .siteSearch,.show,.point,.press,.key,.tileWindow,.copyLink,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
                 }
                 if !needsAX || trusted {
                     help = false; text = ""; activeReflex = (reflex.id, value, name, currentHost ?? ""); steps = replaySteps
@@ -512,7 +731,7 @@ enum VerificationBadge: String, Equatable, Sendable {
             return
         }
         if plan.contains(where:{ step in
-            switch step {case .siteSearch,.show,.point,.press,.key,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.dragXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
+            switch step {case .siteSearch,.show,.point,.press,.key,.tileWindow,.copyLink,.pointer,.pointerDouble,.pointerRight,.clickXY,.doubleClickXY,.rightClickXY,.dragXY,.scroll,.pixels,.pageScroll,.scrollMore,.scrollMoreScaled,.type:return true;default:return false}
         }) && !trusted {
             status = "Desktop access is off. Enable Blueski, switch back to your app and retry."
             expanded = true
@@ -527,6 +746,7 @@ enum VerificationBadge: String, Equatable, Sendable {
     }
     func next() {
         guard !steps.isEmpty else {
+            _ = ActionJournal.shared.finishTask()
             let wasReflex = activeReflex != nil
             if wasReflex {
                 status = "⚡ Reflex · " + status
@@ -614,11 +834,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                 guard generation == token else {return}
                 status = result; restorePanel()
                 if goal != nil {
-                    if (provider.backend == .codexCLI || provider.usesGeminiLive) && decide == nil {
-                        runCodexLiveGoal(useGeminiLive:provider.usesGeminiLive)
-                    } else {
-                        continueGoal()
-                    }
+                    startPlanner()
                 } else {
                     next()
                 }
@@ -687,14 +903,22 @@ enum VerificationBadge: String, Equatable, Sendable {
                 try await Task.sleep(nanoseconds:15_000_000)
                 try Task.checkCancellation()
             }
+            try await SpeechHesitationGate.shared.awaitIfHesitating()
             let result = try await action()
             if needsHide {
                 try await Task.sleep(nanoseconds:15_000_000)
             }
             guard !Task.isCancelled else {return false}
             windowCache = nil
+            goal?.actionsCompleted += 1
             status = result + elapsedTag()
             return true
+        } catch let partialErr as InterruptedTypingError {
+            goal?.partialTypedPrefix += partialErr.result.typedPrefix
+            let hint = "INTERRUPTED TYPING RECEIPT: Typed \"\(partialErr.result.typedPrefix)\" (\(partialErr.result.typedCharacters)/\(partialErr.result.fullText.count) chars) before interruption. Remaining: \"\(partialErr.result.remainingSuffix)\"."
+            goal?.recoveryHint = hint
+            status = partialErr.localizedDescription
+            return false
         } catch {
             if !Task.isCancelled {status = SecretRedactor.redact(error.localizedDescription, extraSecrets:[provider.secret])}
             return false
@@ -703,6 +927,7 @@ enum VerificationBadge: String, Equatable, Sendable {
     /// Inspect the Accessibility element + nearby controls/OCR text at a coordinate click target
     /// so coordinate-based clicks enforce the exact same SafetyGuard protections as named button clicks.
     func inspectPointSafety(at screenPt:CGPoint, normPt:NormalizedPoint?, pid:pid_t) -> ActionDecision {
+        if unleashed {return .allow}
         var nearby:[String] = []
         var isSecure = false
         var hit:AXUIElement?
@@ -853,6 +1078,11 @@ enum VerificationBadge: String, Equatable, Sendable {
                let bounds = frameOf(win) {
                 marks.drawCircle(normX:pt.x, normY:pt.y, normR:32, text:"Dry-run click", in:bounds)
                 companion.fly(to:pt.screenPoint(in:bounds), mood:.hovering, label:"Dry-run click", autoHideAfter:3.0)
+            } else if case .moveXY(let pt) = command, let app = target,
+                      let win:AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), "AXFocusedWindow"),
+                      let bounds = frameOf(win) {
+                marks.drawCircle(normX:pt.x, normY:pt.y, normR:24, text:"Dry-run move", in:bounds)
+                companion.fly(to:pt.screenPoint(in:bounds), mood:.hovering, label:"Dry-run move", autoHideAfter:2.0)
             } else if case .dragXY(let p1, let p2, _) = command, let app = target,
                       let win:AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), "AXFocusedWindow"),
                       let bounds = frameOf(win) {
@@ -961,9 +1191,18 @@ enum VerificationBadge: String, Equatable, Sendable {
             status = "Waiting \(seconds)s…"
             return await waitForPlanner(seconds:seconds,view:observed)
         }
+        if case let .mediaKey(keyType, repeatCount, label) = command {
+            clear()
+            Events.postMediaKey(keyType, repeatCount:repeatCount)
+            status = label + "." + elapsedTag()
+            return true
+        }
+        if case .rewind = command {
+            return await performRewind()
+        }
         if case let .visit(visit) = command {
             clear()
-            let urlPolicy = SafetyGuard.evaluate(url:visit.url)
+            let urlPolicy = SafetyGuard.evaluate(url:visit.url, unleashed:unleashed)
             let performVisit:@MainActor () async throws -> String = { [weak self] in
                 guard let self else {throw CancellationError()}
                 let requested = visit.browser ?? self.goal.flatMap { Visit.requestedBrowser(in:$0.request) } ?? Visit.browserName(self.name) ?? "browser"
@@ -985,6 +1224,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                 self.windowCache = nil
                 self.goal?.visualHost = host.lowercased()
                 self.recentSite.record(visit.url,pid:app.processIdentifier,now:ProcessInfo.processInfo.systemUptime)
+                ActionJournal.shared.record(.openedURL(url:visit.url.absoluteString))
                 if self.goal == nil && !self.privateSession {
                     self.conversation.append("Opened \(visit.url.absoluteString) in \(self.name)")
                     self.conversation = Array(self.conversation.suffix(3))
@@ -1007,12 +1247,12 @@ enum VerificationBadge: String, Equatable, Sendable {
                 }
                 return "Sent "+host+" to "+self.name+"." + self.elapsedTag()
             }
-            if case .confirm(let reason) = urlPolicy {
+            if !unleashed, case .confirm(let reason) = urlPolicy {
                 return prepare("\(reason) · Open \(visit.url.absoluteString)?", sensitive:true) {
                     try await performVisit()
                 }
             }
-            if !autoExecute {
+            if !(autoExecute || unleashed) {
                 return prepare("Open \(visit.url.absoluteString)?", sensitive:false) {
                     try await performVisit()
                 }
@@ -1060,7 +1300,7 @@ enum VerificationBadge: String, Equatable, Sendable {
         }
         guard let window = discovered else {status = "No focused window in "+name+". Select a window and retry.";return false}
         let targetInput = InputTarget(pid:app.processIdentifier, window:window, background:isBg)
-        if let task = goal, VisualIntent.copyPrompt(task.request) {
+        if !unleashed, let task = goal, VisualIntent.copyPrompt(task.request) {
             if case .key(let key) = command, !["tab","shift+tab","escape","up","down"].contains(key.name) {
                 status = "Use the visible words with type. Shortcuts and submission are disabled for this request."
                 return false
@@ -1078,7 +1318,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                     let cachedIDs = matches(q, in:cached.controls.map{$0.label})
                     if cachedIDs.count == 1 {
                         let c = cached.controls[cachedIDs[0]]
-                        if autoExecute && !SafetyGuard.isRiskyLabel(c.label) {
+                        if (autoExecute || unleashed) && (unleashed || !SafetyGuard.isRiskyLabel(c.label, unleashed:false)) {
                             let pt = CGPoint(x:c.frame.midX,y:c.frame.midY)
                             let hide = panelContains?(pt) ?? false
                             let ok = await executeNow(needsHide:hide) {try targetInput.press(c)}
@@ -1093,7 +1333,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                     let fastHit = await Task.detached(priority:.userInitiated) {findControlFast(window, matching:q)}.value
                     if let fastHit {
                         guard !Task.isCancelled, current(window) else {return false}
-                        if autoExecute && !SafetyGuard.isRiskyLabel(fastHit.label) {
+                        if (autoExecute || unleashed) && (unleashed || !SafetyGuard.isRiskyLabel(fastHit.label, unleashed:false)) {
                             marks.flash(at:CGPoint(x:fastHit.frame.midX,y:fastHit.frame.midY))
                             let hide = panelContains?(CGPoint(x:fastHit.frame.midX,y:fastHit.frame.midY)) ?? false
                             return await executeNow(needsHide:hide) {try targetInput.press(fastHit)}
@@ -1129,14 +1369,14 @@ enum VerificationBadge: String, Equatable, Sendable {
                        let bounds = frameOf(window) {
                         let screenPt = pt.screenPoint(in:bounds)
                         let policy = inspectPointSafety(at:screenPt, normPt:pt, pid:app.processIdentifier)
-                        if case .deny(let reason) = policy {status = reason; return false}
-                        let risky = SafetyGuard.isRiskyLabel(hit.text) || policy != .allow
+                        if !unleashed, case .deny(let reason) = policy {status = reason; return false}
+                        let risky = !unleashed && (SafetyGuard.isRiskyLabel(hit.text, unleashed:false) || policy != .allow)
                         let action:() async throws -> String = { [weak self] in
                             let actual = try targetInput.clickNormalized(pt)
                             await MainActor.run {self?.marks.flash(at:actual)}
                             return "Clicked “\(hit.text)” (OCR)"
                         }
-                        if autoExecute && !risky {
+                        if (autoExecute || unleashed) && !risky {
                             return await executeNow(needsHide:panelContains?(screenPt) ?? false, action)
                         }
                         marks.flash(at:screenPt)
@@ -1168,14 +1408,14 @@ enum VerificationBadge: String, Equatable, Sendable {
                            let bounds = frameOf(window) {
                             let screenPt = pt.screenPoint(in:bounds)
                             let policy = inspectPointSafety(at:screenPt, normPt:pt, pid:app.processIdentifier)
-                            if case .deny(let reason) = policy {status = reason; return false}
-                            let risky = SafetyGuard.isRiskyLabel(hit.text) || policy != .allow
+                            if !unleashed, case .deny(let reason) = policy {status = reason; return false}
+                            let risky = !unleashed && (SafetyGuard.isRiskyLabel(hit.text, unleashed:false) || policy != .allow)
                             let action:() async throws -> String = { [weak self] in
                                 let actual = try targetInput.clickNormalized(pt)
                                 await MainActor.run {self?.marks.flash(at:actual)}
                                 return "Clicked “\(hit.text)” (OCR)"
                             }
-                            if autoExecute && !risky {
+                            if (autoExecute || unleashed) && !risky {
                                 return await executeNow(needsHide:panelContains?(screenPt) ?? false, action)
                             }
                             marks.flash(at:screenPt)
@@ -1211,6 +1451,44 @@ enum VerificationBadge: String, Equatable, Sendable {
             marks.draw(controls)
             status = controls.count == 1 ? "Found it. Say “click it” or select below." : "\(controls.count) controls · choose a number"
             return query == nil || controls.count == 1
+        case .moveXY(let pt):
+            clear()
+            guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
+            let screenPt = pt.screenPoint(in:bounds)
+            guard bounds.contains(screenPt) else {status = InputFailure.outside.localizedDescription; return false}
+            let action:() async throws -> String = { [weak self] in
+                let actual = try await targetInput.moveNormalizedSmooth(pt, from:origin, speed:.fast)
+                await MainActor.run {
+                    self?.pointer = actual
+                    self?.companion.fly(to:actual, mood:.hovering, label:"Pointer", autoHideAfter:1.3)
+                }
+                return "Moved pointer to (\(pt.formatted)) in \(self?.name ?? "app")."
+            }
+            if autoExecute || unleashed {
+                return await executeNow(needsHide:panelContains?(screenPt) ?? false, keepCompanion:true, action)
+            }
+            marks.flash(at:screenPt)
+            return prepare("Move pointer to (\(pt.formatted)) in \(name)?", targetPoint:screenPt, normPoint:pt, sensitive:false, action:action)
+        case .moveRel(let rel):
+            clear()
+            guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
+            let curNormX = min(1000, max(0, Int(((origin.x - bounds.minX) / max(1, bounds.width) * 1000.0).rounded())))
+            let curNormY = min(1000, max(0, Int(((origin.y - bounds.minY) / max(1, bounds.height) * 1000.0).rounded())))
+            let targetNP = NormalizedPoint(x:curNormX, y:curNormY)!.applying(rel)
+            let screenPt = targetNP.screenPoint(in:bounds)
+            let action:() async throws -> String = { [weak self] in
+                let actual = try await targetInput.moveNormalizedSmooth(targetNP, from:origin, speed:.fast)
+                await MainActor.run {
+                    self?.pointer = actual
+                    self?.companion.fly(to:actual, mood:.hovering, label:"Pointer", autoHideAfter:1.3)
+                }
+                return "Moved pointer to (\(targetNP.formatted)) in \(self?.name ?? "app")."
+            }
+            if autoExecute || unleashed {
+                return await executeNow(needsHide:panelContains?(screenPt) ?? false, keepCompanion:true, action)
+            }
+            marks.flash(at:screenPt)
+            return prepare("Move pointer to (\(targetNP.formatted)) in \(name)?", targetPoint:screenPt, normPoint:targetNP, sensitive:false, action:action)
         case .clickXY(let pt), .doubleClickXY(let pt), .rightClickXY(let pt):
             clear()
             let button:MouseButtonKind
@@ -1234,11 +1512,11 @@ enum VerificationBadge: String, Equatable, Sendable {
                 }
                 return "\(verb)ed (\(pt.formatted)) in \(self?.name ?? "app")."
             }
-            if case .confirm(let reason) = policy {
+            if !unleashed, case .confirm(let reason) = policy {
                 marks.flash(at:screenPt)
                 return prepare("\(reason) · \(verb) at (\(pt.formatted)) in \(name)?", targetPoint:screenPt, normPoint:pt, sensitive:true, action:action)
             }
-            if autoExecute {
+            if autoExecute || unleashed {
                 return await executeNow(needsHide:panelContains?(screenPt) ?? false, action)
             }
             marks.flash(at:screenPt)
@@ -1259,11 +1537,11 @@ enum VerificationBadge: String, Equatable, Sendable {
                 await MainActor.run {self?.marks.flash(at:origin)}
                 return "\(verb)ed."
             }
-            if case .confirm(let reason) = policy {
+            if !unleashed, case .confirm(let reason) = policy {
                 marks.flash(at:origin)
                 return prepare("\(reason) · \(verb) at (\(Int(origin.x)), \(Int(origin.y))) in \(name)?", targetPoint:origin, normPoint:normPt, sensitive:true, action:action)
             }
-            if autoExecute {return await executeNow(needsHide:panelContains?(origin) ?? false, action)}
+            if autoExecute || unleashed {return await executeNow(needsHide:panelContains?(origin) ?? false, action)}
             return prepare("\(verb) the saved pointer position in "+name+" at (\(Int(origin.x)), \(Int(origin.y)))?", targetPoint:origin, normPoint:normPt, sensitive:false, action:action)
         case let .dragXY(fromPt, toPt, mods):
             clear()
@@ -1283,22 +1561,22 @@ enum VerificationBadge: String, Equatable, Sendable {
                 }
                 return "Dragged\(modTag) (\(fromPt.formatted)) → (\(toPt.formatted)) in \(self?.name ?? "app")."
             }
-            if case .confirm(let reason) = p1Policy {
+            if !unleashed, case .confirm(let reason) = p1Policy {
                 marks.drawLine(x1:fromPt.x, y1:fromPt.y, x2:toPt.x, y2:toPt.y, text:"Drag\(modTag)", in:bounds)
                 return prepare("\(reason) · Drag\(modTag) from (\(fromPt.formatted)) to (\(toPt.formatted)) in \(name)?", targetPoint:p1, normPoint:fromPt, sensitive:true, action:action)
             }
-            if case .confirm(let reason) = p2Policy {
+            if !unleashed, case .confirm(let reason) = p2Policy {
                 marks.drawLine(x1:fromPt.x, y1:fromPt.y, x2:toPt.x, y2:toPt.y, text:"Drag\(modTag)", in:bounds)
                 return prepare("\(reason) · Drag\(modTag) from (\(fromPt.formatted)) to (\(toPt.formatted)) in \(name)?", targetPoint:p1, normPoint:fromPt, sensitive:true, action:action)
             }
-            if autoExecute {return await executeNow(needsHide:panelContains?(p1) ?? false, action)}
+            if autoExecute || unleashed {return await executeNow(needsHide:panelContains?(p1) ?? false, action)}
             marks.drawLine(x1:fromPt.x, y1:fromPt.y, x2:toPt.x, y2:toPt.y, text:"Drag\(modTag)", in:bounds)
             return prepare("Drag\(modTag) from (\(fromPt.formatted)) to (\(toPt.formatted)) in \(name)?", targetPoint:p1, normPoint:fromPt, sensitive:false, action:action)
         case .key(let key):
             clear()
             let focusedLbl = targetInput.field.flatMap {labelOf($0)}
             let policy = SafetyGuard.evaluate(label:focusedLbl, shortcut:key,
-                isSecureField:targetInput.field.map(targetInput.isSecure) ?? false)
+                isSecureField:targetInput.field.map(targetInput.isSecure) ?? false, unleashed:unleashed)
             if case .deny(let reason) = policy {status = reason; return false}
             let action:() async throws -> String = {
                 try targetInput.shortcut(key)
@@ -1311,26 +1589,30 @@ enum VerificationBadge: String, Equatable, Sendable {
             if case .confirm(let reason) = policy {
                 return prepare("\(reason) · Press \(key.name) in \(name)?", sensitive:true, action:action)
             }
-            if autoExecute {return await executeNow(needsHide:false, action)}
+            if autoExecute || unleashed {return await executeNow(needsHide:false, action)}
             return prepare("Press "+key.name+" in "+name+"?", action:action)
         case let .type(value):
             clear()
-            let policy = SafetyGuard.evaluate(typedText:value)
+            let policy = SafetyGuard.evaluate(typedText:value, unleashed:unleashed)
             if case .deny(let reason) = policy {status = reason; return false}
             let shiftReturn = InputTarget.usesShiftReturnForNewline(bundleID:app.bundleIdentifier, name:name)
-            do {_ = try targetInput.editable(allowWebArea:allowWebAreaTyping)} catch {status = error.localizedDescription;return false}
-            let readPrompt = goal.map { VisualIntent.copyPrompt($0.request) } ?? false
+            do {_ = try targetInput.editable(allowWebArea:allowWebAreaTyping, unleashed:unleashed)} catch {status = error.localizedDescription;return false}
+            let readPrompt = !unleashed && (goal.map { VisualIntent.copyPrompt($0.request) } ?? false)
             let action:() async throws -> String = { [weak self] in
+                let msg:String
                 if readPrompt {
                     guard let self else {throw CancellationError()}
-                    return try await self.typeVisible(value,targetInput:targetInput,app:app)
+                    msg = try await self.typeVisible(value,targetInput:targetInput,app:app)
+                } else {
+                    msg = try await targetInput.type(value, allowWebArea:allowWebAreaTyping, useShiftReturn:shiftReturn)
                 }
-                return try await targetInput.type(value, allowWebArea:allowWebAreaTyping, useShiftReturn:shiftReturn)
+                ActionJournal.shared.record(.typedText(charCount:value.count, bundleID:app.bundleIdentifier))
+                return msg
             }
             if case .confirm(let reason) = policy {
                 return prepare("\(reason) · Insert text in \(name)?", action:action)
             }
-            if autoExecute {return await executeNow(needsHide:false, action)}
+            if autoExecute || unleashed {return await executeNow(needsHide:false, action)}
             return prepare("Insert “"+value+"” at the selection in "+name+"?", action:action)
         case let .annotateBox(x, y, w, h, text):
             guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
@@ -1360,15 +1642,59 @@ enum VerificationBadge: String, Equatable, Sendable {
         case .siteSearch(let query,let host):
             clear()
             guard BrowserContext.isBrowser(bundleID:app.bundleIdentifier,name:name),
-                  SafetyGuard.evaluate(typedText:query) == .allow else {
+                  unleashed || SafetyGuard.evaluate(typedText:query, unleashed:false) == .allow else {
                 status = "Cannot safely search this page."; return false
             }
             let action:() async throws -> String = {
                 try await targetInput.searchPage(query,host:host,app:app)
                 return "Submitted search on \(host)."
             }
-            if autoExecute {return await executeNow(action)}
+            if autoExecute || unleashed {return await executeNow(action)}
             return prepare("Search \(host) for “\(query)” in this tab?",action:action)
+        case let .tileWindow(layout):
+            clear()
+            let action:() async throws -> String = { [weak self] in
+                guard let self else {throw CancellationError()}
+                let screens = InputTarget.screenFramesTopLeft()
+                let winFrame = frameOf(window)
+                let visible = winFrame.flatMap { wf in
+                    screens.first(where:{ $0.frame.contains(CGPoint(x:wf.midX, y:wf.midY)) })?.visible
+                } ?? screens.first?.visible
+                guard let visible else {throw InputFailure.unavailable}
+                guard arrangeFrontmostWindow(layout, visibleBoundsTopLeft:visible, app:app) else {
+                    throw ModelFailure(description:"Couldn’t resize \(self.name)’s window.")
+                }
+                self.windowCache = nil
+                let label = layout == .leftHalf ? "left half" : (layout == .rightHalf ? "right half" : "maximized")
+                return "Tiled \(self.name) (\(label))."
+            }
+            if autoExecute || unleashed {return await executeNow(needsHide:false, action)}
+            return prepare("Tile \(name) window?", action:action)
+        case .copyLink:
+            clear()
+            let appName = name
+            let action:() async throws -> String = {
+                if let pageURL = BrowserContext.inspect(app:app, window:window).url {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(pageURL.absoluteString, forType:.string)
+                    return "Copied link to clipboard."
+                }
+                guard BrowserContext.isBrowser(bundleID:app.bundleIdentifier, name:appName),
+                      let cmdL = Shortcut.parse("cmd+l"),
+                      let cmdC = Shortcut.parse("cmd+c"),
+                      let esc = Shortcut.parse("escape") else {
+                    throw ModelFailure(description:"Switch to a browser window to copy the page link.")
+                }
+                try targetInput.shortcut(cmdL)
+                try await Task.sleep(for:.milliseconds(55))
+                try targetInput.shortcut(cmdC)
+                try await Task.sleep(for:.milliseconds(35))
+                try targetInput.shortcut(esc)
+                return "Copied link to clipboard."
+            }
+            if autoExecute || unleashed {return await executeNow(needsHide:false, action)}
+            return prepare("Copy page link from \(name)?", action:action)
         case .scroll,.pixels,.pageScroll:
             clear()
             do {
@@ -1378,22 +1704,165 @@ enum VerificationBadge: String, Equatable, Sendable {
                 let refRect = (webBounds.map { bounds.intersection($0) }.flatMap { $0.isEmpty ? nil : $0 }) ?? bounds
                 let viewportHeight = max(120.0, Double(refRect.height))
                 let amount:Int
+                let smoothSteps:Int
                 switch command {
-                case .pixels(let n): amount = n
-                case .scroll(let dir): amount = 360 * dir
-                case .pageScroll(let pages): amount = Int((viewportHeight * 0.85 * pages).rounded())
+                case .pixels(let n):
+                    amount = n
+                    smoothSteps = abs(n) <= 220 ? 5 : (abs(n) >= 700 ? 8 : 6)
+                case .scroll(let dir):
+                    amount = 360 * dir
+                    smoothSteps = 6
+                case .pageScroll(let pages):
+                    amount = Int((viewportHeight * 0.85 * pages).rounded())
+                    smoothSteps = 8
                 default: return false
                 }
                 let point = PageInteraction.scrollPoint(window:bounds,pointer:origin,browser:browser,
                     webBounds:webBounds)
-                try targetInput.scroll(amount,at:point)
-                lastScroll = (amount >= 0 ? 1 : -1, abs(amount), ProcessInfo.processInfo.systemUptime)
+                try await targetInput.scrollSmooth(totalPixelsY:amount, steps:smoothSteps, at:point, browser:browser)
+                let now = ProcessInfo.processInfo.systemUptime
+                lastScroll = (amount >= 0 ? 1 : -1, abs(amount), now)
+                lastLiveScrollDirection = amount >= 0 ? .down : .up
+                lastLiveScrollAt = now
                 windowCache = nil
                 status = "Sent scroll to "+name+"." + elapsedTag()
                 return true
             } catch {if !Task.isCancelled {status = error.localizedDescription};return false}
         default:return false
         }
+    }
+
+    @discardableResult
+    func processLiveScrollPartial(_ rawTranscript:String, token:UUID) -> Bool {
+        guard turn == token, executionMode.allowsChanges, trusted, !busy, goal == nil, pending == nil else {
+            return false
+        }
+        guard let parsed = LiveScrollParser.parse(
+            from:rawTranscript,
+            lastDirection:lastLiveScrollDirection,
+            inScrollFlow:isInScrollFlow
+        ), parsed.isPureScroll else {
+            return false
+        }
+        if parsed.steps.count > liveScrollStepCount {
+            let newSteps = Array(parsed.steps[liveScrollStepCount...])
+            liveScrollStepCount = parsed.steps.count
+            enqueueLiveScroll(newSteps, chain:liveScrollChain)
+        }
+        return true
+    }
+
+    func enqueueLiveScroll(_ steps:[LiveScrollStep], chain:Int? = nil) {
+        guard !steps.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = steps.last {
+            lastLiveScrollDirection = last.direction
+            lastLiveScrollAt = now
+        }
+        liveScrollPendingSteps.append(contentsOf:steps)
+        guard liveScrollTask == nil else { return }
+        let expectedChain = chain ?? liveScrollChain
+        liveScrollTask = Task { @MainActor [weak self] in
+            while let self,
+                  !Task.isCancelled,
+                  expectedChain == self.liveScrollChain,
+                  self.trusted,
+                  self.executionMode.allowsChanges,
+                  !self.liveScrollPendingSteps.isEmpty {
+                let step = self.liveScrollPendingSteps.removeFirst()
+                await self.performLiveScroll(step)
+            }
+            if let self { self.liveScrollTask = nil }
+        }
+    }
+
+    func performLiveScroll(_ step:LiveScrollStep) async {
+        let isBg = executionMode == .background
+        let front = NSWorkspace.shared.frontmostApplication
+        let app = isBg ? target : (front?.bundleIdentifier == Bundle.main.bundleIdentifier ? target : (front ?? target))
+        guard let app, isBg || app.isActive else { return }
+        guard unleashed || !WindowReader.excluded(app.bundleIdentifier) else { return }
+        let dir = (step.direction == .down ? 1 : -1)
+        let amount = dir * step.magnitude.totalPixels
+        let cursor = CGEvent(source:nil)?.location ?? pointer
+        let isBrowser = BrowserContext.isBrowser(bundleID:app.bundleIdentifier, name:app.localizedName ?? "")
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        let win:AXUIElement? = attr(root, "AXFocusedWindow") ?? (isBg ? (attr(root, "AXWindows") as [AXUIElement]?)?.first : nil)
+        do {
+            if let win {
+                let targetInput = InputTarget(pid:app.processIdentifier, window:win, background:isBg)
+                try await targetInput.scrollSmooth(totalPixelsY:amount, steps:step.magnitude.steps, at:cursor, browser:isBrowser)
+            } else {
+                let fallback = InputTarget.resolveFallbackScrollPoint(cursor:cursor, windowFrame:nil, isBrowser:isBrowser) ?? cursor
+                try await Events.scrollSmooth(totalPixelsY:amount, steps:step.magnitude.steps, at:fallback, preserveCursor:true) { ev in
+                    if isBg { ev.postToPid(app.processIdentifier) } else { ev.post(tap:.cghidEventTap) }
+                }
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            lastScroll = (dir, step.magnitude.totalPixels, now)
+            lastLiveScrollDirection = step.direction
+            lastLiveScrollAt = now
+            windowCache = nil
+            status = step.direction == .down ? "Scrolled down." : "Scrolled up."
+        } catch {
+            // Keep smooth live scroll resilient to transient cancellation.
+        }
+    }
+
+    private func performRewind() async -> Bool {
+        clear()
+        let entries = ActionJournal.shared.takeLastCompletedEntries()
+        guard !entries.isEmpty else {
+            status = "Nothing recent to rewind."
+            return false
+        }
+        let summary = ActionJournal.summarize(entries:entries)
+        var restoreBundleID:String? = nil
+        var hadMutatingError = false
+        for entry in entries.reversed() {
+            switch entry {
+            case .switchedFromApp(let bid, _):
+                restoreBundleID = bid
+            case .openedURL:
+                if AXIsProcessTrusted(),
+                   let app = target ?? NSWorkspace.shared.frontmostApplication,
+                   app.bundleIdentifier != Bundle.main.bundleIdentifier,
+                   let win:AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), "AXFocusedWindow"),
+                   let cmdW = Shortcut.parse("cmd+w") {
+                    let ti = InputTarget(pid:app.processIdentifier, window:win, background:executionMode == .background)
+                    do {
+                        try ti.shortcut(cmdW)
+                        try? await Task.sleep(for:.milliseconds(60))
+                    } catch { hadMutatingError = true }
+                }
+            case .typedText(_, let bid):
+                if let bid, let targetApp = NSRunningApplication.runningApplications(withBundleIdentifier:bid).first, !targetApp.isActive {
+                    _ = targetApp.activate()
+                    try? await Task.sleep(for:.milliseconds(70))
+                }
+                if AXIsProcessTrusted(),
+                   let app = (bid.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier:$0).first }) ?? target ?? NSWorkspace.shared.frontmostApplication,
+                   app.bundleIdentifier != Bundle.main.bundleIdentifier,
+                   let win:AXUIElement = attr(AXUIElementCreateApplication(app.processIdentifier), "AXFocusedWindow"),
+                   let cmdZ = Shortcut.parse("cmd+z") {
+                    let ti = InputTarget(pid:app.processIdentifier, window:win, background:executionMode == .background)
+                    do {
+                        try ti.shortcut(cmdZ)
+                        try? await Task.sleep(for:.milliseconds(60))
+                    } catch { hadMutatingError = true }
+                }
+            }
+        }
+        if let bid = restoreBundleID,
+           bid != Bundle.main.bundleIdentifier,
+           let priorApp = NSRunningApplication.runningApplications(withBundleIdentifier:bid).first,
+           !priorApp.isActive {
+            _ = priorApp.activate()
+        }
+        windowCache = nil
+        status = (hadMutatingError ? "Partially rewound \(summary)." : "Rewound \(summary).") + elapsedTag()
+        return !hadMutatingError
     }
 }
 
@@ -1439,7 +1908,7 @@ extension InputTarget {
         }
         let input = match.item
         try validatePage()
-        guard !isSecure(input), !SafetyGuard.isRiskyLabel(match.label) else {throw InputFailure.secure}
+        guard SafetyGuard.isUnleashed() || (!isSecure(input) && !SafetyGuard.isRiskyLabel(match.label, unleashed:false)) else {throw InputFailure.secure}
         if AXUIElementSetAttributeValue(input,"AXFocused" as CFString,kCFBooleanTrue) != .success {
             let current:AXUIElement? = attr(root,"AXFocusedUIElement")
             if current.map({CFEqual($0,input)}) != true {

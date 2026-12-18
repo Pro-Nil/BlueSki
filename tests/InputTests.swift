@@ -27,6 +27,8 @@ import AppKit
         }
         precondition(saved == string)
         let point = CGPoint(x:112,y:231)
+        let moveEv = try Events.move(point)
+        precondition(moveEv.type == .mouseMoved && moveEv.location == point)
         let click = try Events.click(point)
         precondition(click.map{$0.type} == [.leftMouseDown,.leftMouseUp])
         precondition(click.allSatisfy{$0.location == point && $0.getIntegerValueField(.mouseEventClickState) == 1})
@@ -67,6 +69,42 @@ import AppKit
             }
             try await task.value
         }
+        var smart = InputGuard(cursor:CGPoint(x:200, y:200), tolerance:14)
+        precondition(smart.evaluateSmartMovement(current:CGPoint(x:205, y:205), now:1.0) == .clear)
+        precondition(smart.evaluateSmartMovement(current:CGPoint(x:235, y:210), now:1.05) == .settlingBump)
+        precondition(smart.evaluateSmartMovement(current:CGPoint(x:204, y:202), now:1.30) == .clear)
+        precondition(smart.evaluateSmartMovement(current:CGPoint(x:240, y:210), now:2.0) == .settlingBump)
+        precondition(smart.evaluateSmartMovement(current:CGPoint(x:260, y:215), now:2.35) == .takeover)
+        precondition(smart.evaluateSmartMovement(current:CGPoint(x:340, y:200), now:3.0) == .takeover)
+
+        var glidePoints:[CGPoint] = []
+        try await Events.smoothMove(from:.zero, to:CGPoint(x:200, y:100), speed:.fast) { glidePoints.append($0.location) }
+        precondition(glidePoints.count >= 2 && glidePoints.last == CGPoint(x:200, y:100))
+
+        let partial = PartialTypeResult(fullText:"LOVE", typedCharacters:2, completed:false)
+        precondition(partial.typedPrefix == "LO" && partial.remainingSuffix == "VE")
+
+        // Benson ease-out smooth scroll & chrome-safe retargeting checks
+        var scrollDeltas:[Int64] = []
+        var sawCursorWarp = false
+        try await Events.scrollSmooth(totalPixelsY:360, steps:6, stepDelayNs:100_000, at:point, preserveCursor:true, moveCursor:false) { ev in
+            if ev.type == .mouseMoved { sawCursorWarp = true }
+            if ev.type == .scrollWheel {
+                scrollDeltas.append(ev.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+            }
+        }
+        precondition(!sawCursorWarp && scrollDeltas.count == 6 && scrollDeltas.reduce(0, +) == -360)
+        precondition(abs(scrollDeltas.first!) > abs(scrollDeltas.last!))
+
+        let testScreen = (frame:CGRect(x:0, y:0, width:1440, height:900), visible:CGRect(x:0, y:25, width:1440, height:875))
+        let browserWin = CGRect(x:100, y:60, width:1200, height:800)
+        let toolbarHit = InputTarget.resolveFallbackScrollPoint(cursor:CGPoint(x:500, y:100), windowFrame:browserWin, isBrowser:true, screens:[testScreen])
+        precondition(toolbarHit != nil && toolbarHit!.y >= browserWin.minY + 132)
+        let bodyHit = InputTarget.resolveFallbackScrollPoint(cursor:CGPoint(x:500, y:450), windowFrame:browserWin, isBrowser:true, screens:[testScreen])
+        precondition(bodyHit == nil)
+        let menuBarHit = InputTarget.resolveFallbackScrollPoint(cursor:CGPoint(x:500, y:10), windowFrame:browserWin, isBrowser:false, screens:[testScreen])
+        precondition(menuBarHit != nil)
+
         print("Passed cancellation during plain and modified drags.")
         print("Passed keyboard, Unicode, pointer, coordinate, double/right-click, modifier-drag and scroll event checks.")
     }

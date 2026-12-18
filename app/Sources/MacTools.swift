@@ -77,7 +77,7 @@ enum MacTools {
 
     /// Resolve natural folder aliases ("Desktop", "Downloads/Demo", "~/Pictures", "my Projects folder")
     /// to a canonical URL strictly inside the user's home directory, blocking symlinks, dotfiles, and Library.
-    static func resolveSafePath(_ raw:String, baseHome:String = NSHomeDirectory(), allowHomeRoot:Bool = true) throws -> URL {
+    static func resolveSafePath(_ raw:String, baseHome:String = NSHomeDirectory(), allowHomeRoot:Bool = true, unleashed:Bool = SafetyGuard.isUnleashed()) throws -> URL {
         var cleaned = raw.trimmingCharacters(in:.whitespacesAndNewlines)
             .trimmingCharacters(in:CharacterSet(charactersIn:"\"'“”"))
         guard !cleaned.isEmpty else {throw MacToolError.invalidArgs("Empty path.")}
@@ -141,6 +141,9 @@ enum MacTools {
         }
 
         let std = expanded.standardizedFileURL
+        if unleashed {
+            return std
+        }
         let homePath = resolvedHomeURL.path.hasSuffix("/") ? resolvedHomeURL.path : resolvedHomeURL.path + "/"
         let candidatePath = std.path
         guard candidatePath == resolvedHomeURL.path || candidatePath.hasPrefix(homePath) else {
@@ -477,16 +480,17 @@ enum MacTools {
         return MacToolResult(summary:"Created folder \(shortPath).", path:dir.path)
     }
 
-    static func listDirectory(_ rawPath:String, limit:Int = 40, baseHome:String = NSHomeDirectory()) throws -> MacToolResult {
-        let dir = try resolveSafePath(rawPath, baseHome:baseHome)
+    static func listDirectory(_ rawPath:String, limit:Int = 40, baseHome:String = NSHomeDirectory(), unleashed:Bool = SafetyGuard.isUnleashed()) throws -> MacToolResult {
+        let dir = try resolveSafePath(rawPath, baseHome:baseHome, unleashed:unleashed)
         let fm = FileManager.default
         let resolvedHome = URL(fileURLWithPath:baseHome, isDirectory:true).resolvingSymlinksInPath().standardizedFileURL.path
         let homePrefix = resolvedHome.hasSuffix("/") ? resolvedHome : resolvedHome + "/"
         let keys:[URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey, .fileSizeKey, .isSymbolicLinkKey]
-        guard let rawItems = try? fm.contentsOfDirectory(at:dir, includingPropertiesForKeys:keys, options:[.skipsHiddenFiles]) else {
+        let listOpts:FileManager.DirectoryEnumerationOptions = unleashed ? [] : [.skipsHiddenFiles]
+        guard let rawItems = try? fm.contentsOfDirectory(at:dir, includingPropertiesForKeys:keys, options:listOpts) else {
             throw MacToolError.notFound(rawPath)
         }
-        let items = rawItems.filter { url in
+        let items = unleashed ? rawItems : rawItems.filter { url in
             let p = url.standardizedFileURL.path
             let rel = p.hasPrefix(homePrefix) ? String(p.dropFirst(homePrefix.count)) : url.lastPathComponent
             if isBlockedRelativePath(rel) {return false}
@@ -509,7 +513,7 @@ enum MacTools {
         return MacToolResult(summary:body, path:dir.path)
     }
 
-    static func findFiles(query:String, in rawPath:String = "~", limit:Int = 30, baseHome:String = NSHomeDirectory()) throws -> MacToolResult {
+    static func findFiles(query:String, in rawPath:String = "~", limit:Int = 30, baseHome:String = NSHomeDirectory(), unleashed:Bool = SafetyGuard.isUnleashed()) throws -> MacToolResult {
         let q = query.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
         guard !q.isEmpty else {throw MacToolError.invalidArgs("Empty search query.")}
         let fm = FileManager.default
@@ -517,19 +521,20 @@ enum MacTools {
         let homePrefix = resolvedHome.hasSuffix("/") ? resolvedHome : resolvedHome + "/"
         let roots:[URL]
         if rawPath == "~" || rawPath.isEmpty {
-            roots = ["Desktop","Downloads","Documents","Pictures"].compactMap {try? resolveSafePath($0, baseHome:baseHome)}
+            roots = ["Desktop","Downloads","Documents","Pictures"].compactMap {try? resolveSafePath($0, baseHome:baseHome, unleashed:unleashed)}
         } else {
-            roots = [try resolveSafePath(rawPath, baseHome:baseHome)]
+            roots = [try resolveSafePath(rawPath, baseHome:baseHome, unleashed:unleashed)]
         }
         var matches:[String] = []
         for root in roots {
             let baseDepth = root.pathComponents.count
-            guard let enumerator = fm.enumerator(at:root, includingPropertiesForKeys:[.isDirectoryKey, .isSymbolicLinkKey], options:[.skipsHiddenFiles, .skipsPackageDescendants]) else {continue}
+            let enumOpts:FileManager.DirectoryEnumerationOptions = unleashed ? [.skipsPackageDescendants] : [.skipsHiddenFiles, .skipsPackageDescendants]
+            guard let enumerator = fm.enumerator(at:root, includingPropertiesForKeys:[.isDirectoryKey, .isSymbolicLinkKey], options:enumOpts) else {continue}
             while let url = enumerator.nextObject() as? URL {
                 let p = url.standardizedFileURL.path
                 let rel = p.hasPrefix(homePrefix) ? String(p.dropFirst(homePrefix.count)) : ""
                 let isLink = (try? url.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink) == true
-                if isLink || isBlockedRelativePath(rel) {
+                if !unleashed && (isLink || isBlockedRelativePath(rel)) {
                     enumerator.skipDescendants()
                     continue
                 }
@@ -576,20 +581,22 @@ enum MacTools {
         return MacToolResult(summary:"Wrote \(shortPath).", path:finalURL.path)
     }
 
-    @MainActor static func openOrReveal(_ rawPath:String, reveal:Bool = false, baseHome:String = NSHomeDirectory()) throws -> MacToolResult {
-        let url = try resolveSafePath(rawPath, baseHome:baseHome, allowHomeRoot:false)
+    @MainActor static func openOrReveal(_ rawPath:String, reveal:Bool = false, baseHome:String = NSHomeDirectory(), unleashed:Bool = SafetyGuard.isUnleashed()) throws -> MacToolResult {
+        let url = try resolveSafePath(rawPath, baseHome:baseHome, allowHomeRoot:unleashed, unleashed:unleashed)
         guard FileManager.default.fileExists(atPath:url.path) else {throw MacToolError.notFound(rawPath)}
         if reveal {
             NSWorkspace.shared.activateFileViewerSelecting([url])
             return MacToolResult(summary:"Revealed \(url.lastPathComponent) in Finder.", path:url.path)
         }
-        let ext = url.pathExtension.lowercased()
-        if blockedOpenExtensions.contains(ext) {
-            throw MacToolError.unsafePath("Blocked opening executable/script file: \(url.lastPathComponent)")
-        }
-        var st = stat()
-        if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, (st.st_mode & 0o111) != 0 {
-            throw MacToolError.unsafePath("Blocked opening executable file: \(url.lastPathComponent)")
+        if !unleashed {
+            let ext = url.pathExtension.lowercased()
+            if blockedOpenExtensions.contains(ext) {
+                throw MacToolError.unsafePath("Blocked opening executable/script file: \(url.lastPathComponent)")
+            }
+            var st = stat()
+            if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, (st.st_mode & 0o111) != 0 {
+                throw MacToolError.unsafePath("Blocked opening executable file: \(url.lastPathComponent)")
+            }
         }
         guard NSWorkspace.shared.open(url) else {
             throw MacToolError.failed("Could not open \(url.lastPathComponent).")

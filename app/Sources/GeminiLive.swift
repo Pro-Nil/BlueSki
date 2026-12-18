@@ -5,6 +5,7 @@ enum GeminiWireMode: String, Equatable, Sendable {
     case google
     case interactions
     case openRouter
+    case openAIRealtime
 }
 
 /// Pure wire-protocol builder and parser for Google Gemini Live BidiGenerateContent,
@@ -34,6 +35,7 @@ enum GeminiLiveWire {
     }
 
     static func mode(for backend: Backend, model: String) -> GeminiWireMode {
+        if backend == .openAI { return .openAIRealtime }
         if backend == .openRouter { return .openRouter }
         return isInteractionsModel(model) ? .interactions : .google
     }
@@ -111,6 +113,14 @@ enum GeminiLiveWire {
             req.setValue("Bearer " + cleanKey, forHTTPHeaderField:"Authorization")
             req.setValue("Blueski", forHTTPHeaderField:"X-Title")
             return req
+        case .openAIRealtime:
+            let encoded = cleanModel.addingPercentEncoding(withAllowedCharacters:.urlQueryAllowed) ?? cleanModel
+            guard let url = URL(string:"wss://api.openai.com/v1/realtime?model=\(encoded)") else {
+                throw AgentError.invalid
+            }
+            var req = URLRequest(url:url, timeoutInterval:25)
+            req.setValue("Bearer " + cleanKey, forHTTPHeaderField:"Authorization")
+            return req
         }
     }
 
@@ -167,7 +177,7 @@ enum GeminiLiveWire {
                 ev["tools"] = fnTools
             }
             return ev
-        case .openRouter:
+        case .openRouter, .openAIRealtime:
             let openTools:[[String:Any]] = tools.map { t in
                 [
                     "type": "function",
@@ -206,7 +216,7 @@ enum GeminiLiveWire {
             return ["realtimeInput": ["audio": ["mimeType": "audio/pcm;rate=16000", "data": base64PCM]]]
         case .interactions:
             return ["event_type": "input.audio.append", "data": base64PCM]
-        case .openRouter:
+        case .openRouter, .openAIRealtime:
             return ["type": "input_audio_buffer.append", "audio": base64PCM]
         }
     }
@@ -217,7 +227,7 @@ enum GeminiLiveWire {
             return ["realtimeInput": ["audioStreamEnd": true]]
         case .interactions:
             return [:]
-        case .openRouter:
+        case .openRouter, .openAIRealtime:
             return ["type": "input_audio_buffer.commit"]
         }
     }
@@ -240,6 +250,15 @@ enum GeminiLiveWire {
                     "type": "message",
                     "role": "user",
                     "content": [["type": "input_image", "image_url": "data:image/jpeg;base64," + base64JPEG]]
+                ]
+            ]
+        case .openAIRealtime:
+            return [
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "message",
+                    "role": "user",
+                    "content": [["type": "input_image", "detail": "original", "image_url": "data:image/jpeg;base64," + base64JPEG]]
                 ]
             ]
         }
@@ -267,10 +286,10 @@ enum GeminiLiveWire {
                 "content": [["type": "text", "text": text]]
             ])
             return frames
-        case .openRouter:
+        case .openRouter, .openAIRealtime:
             var frames:[[String:Any]] = []
-            if let cameraJPEG {frames.append(imageFrame(mode:.openRouter, base64JPEG:cameraJPEG))}
-            if let base64JPEG {frames.append(imageFrame(mode:.openRouter, base64JPEG:base64JPEG))}
+            if let cameraJPEG {frames.append(imageFrame(mode:mode, base64JPEG:cameraJPEG))}
+            if let base64JPEG {frames.append(imageFrame(mode:mode, base64JPEG:base64JPEG))}
             frames.append([
                 "type": "conversation.item.create",
                 "item": ["type": "message", "role": "user", "content": [["type": "input_text", "text": text]]]
@@ -309,7 +328,7 @@ enum GeminiLiveWire {
                 frames.append(imageFrame(mode:.interactions, base64JPEG:base64JPEG))
             }
             return frames
-        case .openRouter:
+        case .openRouter, .openAIRealtime:
             var frames:[[String:Any]] = [[
                 "type": "conversation.item.create",
                 "item": [
@@ -319,7 +338,7 @@ enum GeminiLiveWire {
                 ]
             ]]
             if !finished {
-                if let base64JPEG {frames.append(imageFrame(mode:.openRouter, base64JPEG:base64JPEG))}
+                if let base64JPEG {frames.append(imageFrame(mode:mode, base64JPEG:base64JPEG))}
                 frames.append(["type": "response.create"])
             }
             return frames
@@ -466,7 +485,7 @@ enum GeminiLiveWire {
             default:
                 break
             }
-        case .openRouter:
+        case .openRouter, .openAIRealtime:
             let type = json["type"] as? String ?? ""
             switch type {
             case "session.created": ev.setupRequested = true
@@ -669,6 +688,7 @@ final class GeminiLiveClient: @unchecked Sendable {
     private let liveTools = LiveToolTracker()
     let executionGuard = LiveExecutionGuard()
     private var ws:URLSessionWebSocketTask?
+    private var usingWebRTC = false
     private var mode:GeminiWireMode = .google
     private var connectedFingerprint = ""
     private var activeConfig:ModelConfig?
@@ -758,6 +778,14 @@ final class GeminiLiveClient: @unchecked Sendable {
     func reset() {
         liveTools.interruptAll()
         executionGuard.reset()
+        let wasWebRTC = lock.withLock { () -> Bool in
+            let w = usingWebRTC
+            usingWebRTC = false
+            return w
+        }
+        if wasWebRTC {
+            Task { @MainActor in RealtimeWebRTCClient.shared.disconnect() }
+        }
         let (task, rw, cancel, ka) = lock.withLock { () -> (URLSessionWebSocketTask?, CheckedContinuation<Void, Error>?, (() -> Void)?, Task<Void, Never>?) in
             let old = ws; let r = readyWaiter; let c = activeCancel; let k = keepAliveTask
             ws = nil; ready = false; connectedFingerprint = ""; resumeHandle = nil
@@ -803,11 +831,40 @@ final class GeminiLiveClient: @unchecked Sendable {
     }
 
     private func sendJSON(_ obj:[String:Any]) {
-        guard !obj.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject:obj),
+        guard !obj.isEmpty else { return }
+        let (useRTC, task) = lock.withLock { (usingWebRTC, ws) }
+        if useRTC {
+            let copy = obj
+            Task { @MainActor in RealtimeWebRTCClient.shared.sendJSON(copy) }
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject:obj),
               let text = String(data:data, encoding:.utf8) else {return}
-        let task = lock.withLock {ws}
         task?.send(.string(text)) { _ in }
+    }
+
+    var isUsingWebRTC:Bool {
+        lock.withLock { usingWebRTC && ready }
+    }
+
+    /// Streams an individual action receipt (`results back`) immediately after each step finishes.
+    func sendImmediateActionReceipt(_ receipt:ActionExecutionReceipt, image:CGImage? = nil) {
+        let (wireMode, isReady) = lock.withLock { (mode, ready) }
+        guard isReady else { return }
+        switch wireMode {
+        case .openAIRealtime, .openRouter:
+            let b64 = image.flatMap { WindowReader.jpegData($0, quality:0.50)?.base64EncodedString() }
+            sendJSON(RealtimeWebRTCProtocol.actionReceiptEvent(receipt:receipt, base64JPEG:b64))
+        case .google:
+            sendJSON([
+                "clientContent": [
+                    "turns": [["role": "user", "parts": [["text": "Action result: \(receipt.receiptLine)"]]]],
+                    "turnComplete": false
+                ]
+            ])
+        case .interactions:
+            break
+        }
     }
 
     private static func fingerprint(config:ModelConfig, voiceEnabled:Bool) -> String {
@@ -816,11 +873,41 @@ final class GeminiLiveClient: @unchecked Sendable {
 
     private func ensureConnected(config:ModelConfig, tools:[[String:Any]], voiceEnabled:Bool = false) async throws -> GeminiWireMode {
         let reqFP = Self.fingerprint(config:config, voiceEnabled:voiceEnabled)
-        if let cachedMode = lock.withLock({ (ready && ws != nil && connectedFingerprint == reqFP) ? mode : nil }) {
+        if let cachedMode = lock.withLock({ (ready && (ws != nil || usingWebRTC) && connectedFingerprint == reqFP) ? mode : nil }) {
             return cachedMode
         }
 
         let primaryMode = GeminiLiveWire.mode(for:config.backend, model:config.effectiveModel)
+        if primaryMode == .openAIRealtime && voiceEnabled {
+            do {
+                try await RealtimeWebRTCClient.shared.connect(
+                    config:config,
+                    tools:tools,
+                    voiceEnabled:voiceEnabled,
+                    onEvent:{ [weak self] obj in
+                        self?.handleIncomingJSONObject(obj, mode:.openAIRealtime, config:config, tools:tools, handle:nil, voiceEnabled:voiceEnabled)
+                    },
+                    onError:{ [weak self] msg in
+                        let h = self?.lock.withLock { self?.activeEventHandler }
+                        var ev = GeminiLiveWire.ParsedEvent()
+                        ev.errorMessage = msg
+                        h?(ev)
+                    }
+                )
+                lock.withLock {
+                    self.mode = .openAIRealtime
+                    self.usingWebRTC = true
+                    self.connectedFingerprint = reqFP
+                    self.activeConfig = config
+                    self.activeTools = tools
+                    self.activeVoiceEnabled = voiceEnabled
+                    self.ready = true
+                }
+                return .openAIRealtime
+            } catch {
+                await MainActor.run { RealtimeWebRTCClient.shared.disconnect() }
+            }
+        }
         do {
             try await openSocket(
                 config:config,
@@ -1041,36 +1128,8 @@ final class GeminiLiveClient: @unchecked Sendable {
                 if let data, let obj = try? JSONSerialization.jsonObject(with:data) as? [String:Any] {
                     let rawEvents = (obj["events"] as? [[String:Any]]) ?? [obj]
                     for item in rawEvents {
-                        let ev = self.lock.withLock {
-                            GeminiLiveWire.parseEvent(mode:mode, json:item, context:&self.interactionsContext)
-                        }
-                        if let h = ev.resumeHandle {self.lock.withLock {self.resumeHandle = h}}
-                        if ev.setupRequested && mode == .openRouter {
-                            self.sendJSON(GeminiLiveWire.setupFrame(mode:.openRouter, model:config.effectiveModel, preferences:config.customPreferences, resumeHandle:handle, tools:tools, voiceEnabled:voiceEnabled))
-                        }
-                        if ev.ready {
-                            let rw = self.lock.withLock { () -> CheckedContinuation<Void, Error>? in
-                                self.ready = true
-                                let r = self.readyWaiter; self.readyWaiter = nil
-                                return r
-                            }
-                            rw?.resume(returning:())
-                        } else if let errText = ev.errorMessage {
-                            let (rw, handler) = self.lock.withLock { () -> (CheckedContinuation<Void, Error>?, ((GeminiLiveWire.ParsedEvent) -> Void)?) in
-                                let r = self.readyWaiter; self.readyWaiter = nil
-                                return (r, self.activeEventHandler)
-                            }
-                            rw?.resume(throwing:ModelFailure(description:errText))
-                            handler?(ev)
-                        } else if ev.renew && mode == .interactions {
+                        if !self.handleIncomingJSONObject(item, mode:mode, config:config, tools:tools, handle:handle, voiceEnabled:voiceEnabled) {
                             shouldContinue = false
-                            Task { [weak self] in
-                                guard let self else { return }
-                                _ = await self.attemptInteractionsReconnect()
-                            }
-                        } else {
-                            let handler = self.lock.withLock {self.activeEventHandler}
-                            handler?(ev)
                         }
                     }
                 }
@@ -1079,6 +1138,49 @@ final class GeminiLiveClient: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    @discardableResult
+    private func handleIncomingJSONObject(
+        _ item:[String:Any],
+        mode:GeminiWireMode,
+        config:ModelConfig,
+        tools:[[String:Any]],
+        handle:String?,
+        voiceEnabled:Bool
+    ) -> Bool {
+        let ev = lock.withLock {
+            GeminiLiveWire.parseEvent(mode:mode, json:item, context:&interactionsContext)
+        }
+        if let h = ev.resumeHandle { lock.withLock { resumeHandle = h } }
+        if ev.setupRequested && (mode == .openRouter || mode == .openAIRealtime) {
+            sendJSON(GeminiLiveWire.setupFrame(mode:mode, model:config.effectiveModel, preferences:config.customPreferences, resumeHandle:handle, tools:tools, voiceEnabled:voiceEnabled))
+        }
+        if ev.ready {
+            let rw = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                self.ready = true
+                let r = self.readyWaiter; self.readyWaiter = nil
+                return r
+            }
+            rw?.resume(returning:())
+        } else if let errText = ev.errorMessage {
+            let (rw, handler) = lock.withLock { () -> (CheckedContinuation<Void, Error>?, ((GeminiLiveWire.ParsedEvent) -> Void)?) in
+                let r = self.readyWaiter; self.readyWaiter = nil
+                return (r, self.activeEventHandler)
+            }
+            rw?.resume(throwing:ModelFailure(description:errText))
+            handler?(ev)
+        } else if ev.renew && mode == .interactions {
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.attemptInteractionsReconnect()
+            }
+            return false
+        } else {
+            let handler = lock.withLock { self.activeEventHandler }
+            handler?(ev)
+        }
+        return true
     }
 
     /// True always-on native speech-to-speech + continuous 1 fps change-gated vision session (zero Apple Speech STT round-trip!).
@@ -1181,10 +1283,18 @@ final class GeminiLiveClient: @unchecked Sendable {
 
     func sendLiveAudioChunk(mode:GeminiWireMode, base64PCM:String) {
         lock.withLock { lastAudioSentAt = ProcessInfo.processInfo.systemUptime }
+        if isUsingWebRTC && mode == .openAIRealtime {
+            Task { @MainActor in RealtimeWebRTCClient.shared.pushAudioPCM16(base64:base64PCM) }
+            return
+        }
         sendJSON(GeminiLiveWire.audioChunkFrame(mode:mode, base64PCM:base64PCM))
     }
 
     func sendLiveVideoFrame(mode:GeminiWireMode, image:CGImage) {
+        if isUsingWebRTC && mode == .openAIRealtime {
+            Task { @MainActor in RealtimeWebRTCClient.shared.pushScreenFrame(image) }
+            return
+        }
         guard let b64 = WindowReader.jpegData(image, quality:0.55)?.base64EncodedString() else {return}
         sendJSON(GeminiLiveWire.imageFrame(mode:mode, base64JPEG:b64))
     }

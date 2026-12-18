@@ -12,10 +12,11 @@ COMMON_APP_FILES=(
     Commands.swift Browser.swift Desktop.swift CompanionAndConfirm.swift Session.swift
     Keys.swift Input.swift Voice.swift SpeechIntent.swift WindowWatch.swift HandsFree.swift
     Intelligence.swift FrameGate.swift KeychainStore.swift MacTools.swift CameraCapture.swift LiveTasks.swift
-    GeminiLive.swift RealtimeAudio.swift LocalSTT.swift SpeculativeEngine.swift TaskVerifier.swift
+    GeminiLive.swift RealtimeWebRTC.swift RealtimeAudio.swift LocalSTT.swift SpeculativeEngine.swift TaskVerifier.swift
     StreamPlanner.swift LocalModels.swift AppNotesAndRoutines.swift OnboardingAndUpdater.swift
     BlueskiLogo.swift Agent.swift Planner.swift SpeechOutput.swift Providers.swift
     HarnessBrains.swift CodexAppServer.swift ReflexEngine.swift Bridge.swift
+    LiveScreenFeed.swift FastActionDSL.swift OpenAIResponsesSocket.swift ContinuousLoopController.swift
 )
 
 APP_FILES=()

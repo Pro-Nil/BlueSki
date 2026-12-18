@@ -31,7 +31,7 @@
 
 Blueski is a native macOS app built on AppKit/SwiftUI, ScreenCaptureKit, Apple Vision, Accessibility APIs, and a 15-tool Rust MCP server. There is no Electron wrapper and no Python needed just to run the app.
 
-It sits under your notch (or top center) as a small orb. Hold **Option + Space**, say what you want, and let go. For simple commands like opening an app, scrolling, shortcuts, switching tabs, or taking a screenshot, it acts locally without waiting on an AI model. When a task actually needs to read the screen or figure out where to click, it sends the Accessibility tree, OCR, or a window capture to the brain you picked.
+It sits under your notch (or top center) as a small orb. Hold **Option + Space**, say what you want, and let go. Simple things like opening apps/tabs, scrolling (`0 ms` partial smooth scroll + 10s scroll flow), snapping windows (`tile left`, `maximize`), volume/playback keys, copying links, or `"rewind that"` run locally right away without hitting a model. For harder tasks it keeps a live `ScreenCaptureKit` frame queue, streams actions line-by-line (plus buffered Turn-1 speculation), masks detected secrets/prompt injections before screenshots leave your Mac, and runs a Two-Tier safety check unless you turn on **Unleash**.
 
 ## What is tested
 
@@ -72,12 +72,12 @@ flowchart LR
 - **Guide:** Answers questions and draws floating highlight boxes, circles, arrows, or labels over a window without clicking anything.
 - **Dry-run:** Shows the planned action so you can preview it without touching anything on screen.
 
-Turn on **Private Session** (lock icon in the bar) whenever you do not want Blueski saving local reflexes, recent context, or per-app notes.
+Turn on **Private Session** (lock icon in the bar) whenever you do not want Blueski saving local reflexes, recent context, or per-app notes. Turn on **Unleash** when you want full unrestricted access without confirmation popups or redaction blocks.
 
 ## Supported brains
 
 - **Subscription CLIs (no API key):** Codex (`codex app-server`), Antigravity (`agy acp`), Claude Code (`claude`)
-- **API keys:** Gemini (including Gemini Live), OpenAI, OpenRouter
+- **API keys:** Gemini (including Gemini Live), OpenAI (Responses WebSocket + Realtime WebRTC `Opus`/`H.264`), OpenRouter
 - **Local:** Ollama, LM Studio, vLLM, Apple Intelligence (on macOS 26+ SDK builds)
 
 ## Voice, live tracking, and MCP

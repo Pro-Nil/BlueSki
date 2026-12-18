@@ -420,6 +420,24 @@ struct Palette: View {
                                         }
                                     }.frame(height: min(142, CGFloat(s.controls.count) * 36))
                                     Button("Clear labels") {s.clear(); s.status = "Labels cleared."}.font(.caption)
+                                } else if s.hasPausedGoal && !s.busy {
+                                    HStack(spacing: 7) {
+                                        Button { s.resumePausedGoal() } label: {
+                                            Label("Resume paused task", systemImage: "play.fill")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .controlSize(.small)
+
+                                        Button("Discard") {
+                                            s.clearPausedGoal()
+                                            s.status = "Paused task discarded."
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        Spacer(minLength: 0)
+                                    }
                                 } else if !s.handsFree {
                                     HStack(spacing: 7) {
                                         chip("Screenshot", "camera.viewfinder", "take a screenshot")
@@ -488,6 +506,7 @@ struct Palette: View {
 
                         Button {
                             s.autoRun.toggle()
+                            if !s.autoRun && s.unleashed { s.setUnleashed(false) }
                             s.status = s.autoRun
                                 ? "Auto mode on · executes automatically (Esc or ⌥ Space stops)."
                                 : "Ask mode · confirms before clicking, typing, or shortcuts."
@@ -499,12 +518,27 @@ struct Palette: View {
                         }.disabled(!s.approval.isEmpty || s.settingsOpen || s.channel != nil)
 
                         Button {
+                            s.toggleUnleash()
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: s.unleashed ? "flame.fill" : "flame")
+                                Text("Unleash").lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                            }
+                            .padding(.horizontal, s.unleashed ? 7 : 0)
+                            .padding(.vertical, s.unleashed ? 2.5 : 0)
+                            .background(s.unleashed ? Color.orange.opacity(0.22) : Color.clear, in: Capsule())
+                            .foregroundStyle(s.unleashed ? Color.orange : Color.secondary)
+                        }
+                        .disabled(s.settingsOpen || s.channel != nil)
+                        .help(s.unleashed ? "Unleash ON · full unrestricted access (no confirmations or blocks)" : "Turn on Unleash for full unrestricted access without confirmation popups")
+
+                        Button {
                             if !s.visionEnabled && !CGPreflightScreenCaptureAccess() {
                                 s.needsScreen = true
                                 s.status = "Allow Screen Recording, then turn on Vision."
                             } else {
                                 s.visionEnabled.toggle()
-                                s.conversation = []; s.forget()
+                                s.conversation = []; s.conversationMemory.clear(); s.forget()
                                 s.status = s.visionEnabled ? "Vision + fast OCR enabled." : "Vision off · using Accessibility controls only."
                             }
                         } label: {
@@ -550,7 +584,7 @@ struct Palette: View {
                 }
                 .buttonStyle(.plain)
                 .padding(18)
-                .frame(width: 468)
+                .frame(width: 516)
                 .background(
                     ZStack {
                         GlassBackdrop(material: .hudWindow, appearance: .darkAqua)

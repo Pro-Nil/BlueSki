@@ -1,106 +1,190 @@
+import AppKit
 import Foundation
 import CoreGraphics
 import Darwin
 
 enum CLILocator {
-    static func binary(
-        for backend:Backend,
-        home:String = NSHomeDirectory(),
-        envPath:String? = ProcessInfo.processInfo.environment["PATH"],
-        isExecutable:(String) -> Bool = { FileManager.default.isExecutableFile(atPath:$0) }
-    ) -> String? {
-        let candidates:[String]
+    private static let cacheLock = NSLock()
+    private static var cachedShellDirs:[String]?
+    private static var cachedShellDirsAt:TimeInterval = 0
+    private static let shellPathTTL:TimeInterval = 60
+
+    static func cliName(for backend:Backend) -> String? {
         switch backend {
-        case .antigravity:
-            candidates = [
-                home+"/.local/bin/agy",
-                home+"/.antigravity/bin/agy",
-                home+"/.antigravity/agy/bin/agy",
-                home+"/.gemini/antigravity/bin/agy",
-                home+"/.gemini/bin/agy",
-                home+"/.npm-global/bin/agy",
-                home+"/bin/agy",
-                "/opt/homebrew/bin/agy",
-                "/usr/local/bin/agy",
-                "/Applications/Antigravity.app/Contents/Resources/bin/agy",
-                home+"/Applications/Antigravity.app/Contents/Resources/bin/agy"
-            ]
-        case .claudeCode:
-            candidates = [
-                home+"/.local/bin/claude",
-                home+"/.claude/local/claude",
-                home+"/.npm-global/bin/claude",
-                home+"/bin/claude",
-                "/opt/homebrew/bin/claude",
-                "/usr/local/bin/claude"
-            ]
-        case .codexCLI:
-            candidates = [
-                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-                home+"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-                "/Applications/Codex.app/Contents/Resources/codex",
-                "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
-                home+"/Applications/Codex.app/Contents/Resources/codex",
-                home+"/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
-                home+"/.local/bin/codex",
-                home+"/.npm-global/bin/codex",
-                home+"/bin/codex",
-                "/opt/homebrew/bin/codex",
-                "/usr/local/bin/codex"
-            ]
-        default:
-            return nil
+        case .antigravity: return "agy"
+        case .claudeCode: return "claude"
+        case .codexCLI: return "codex"
+        default: return nil
         }
-        for path in candidates where isExecutable(path) {return path}
-        if let envPath {
-            let name = backend == .antigravity ? "agy" : (backend == .claudeCode ? "claude" : "codex")
-            for dir in envPath.split(separator:":") {
-                let p = String(dir)+"/"+name
-                if isExecutable(p) {return p}
+    }
+
+    private static func bundleIdentifiers(for backend:Backend) -> [String] {
+        switch backend {
+        case .antigravity: return ["com.google.antigravity"]
+        case .codexCLI: return ["com.openai.codex", "com.openai.chat"]
+        default: return []
+        }
+    }
+
+    static func invalidateCache() {
+        cacheLock.withLock {
+            cachedShellDirs = nil
+            cachedShellDirsAt = 0
+        }
+    }
+
+    /// Dynamically query the user's non-interactive login shell `$PATH` once per TTL
+    /// so GUI-launched `.app` bundles see Homebrew, nvm, bun, XDG, and custom CLI dirs
+    /// without hardcoding filesystem paths.
+    static func loginShellPathDirectories(timeout:TimeInterval = 2.0) -> [String] {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cacheLock.withLock({ (now - cachedShellDirsAt < shellPathTTL) ? cachedShellDirs : nil }) {
+            return cached
+        }
+        let shell:String
+        if let pw = getpwuid(getuid()), let raw = pw.pointee.pw_shell {
+            shell = String(cString:raw)
+        } else {
+            shell = "/bin/zsh"
+        }
+        var dirs:[String] = []
+        if FileManager.default.isExecutableFile(atPath:shell) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath:shell)
+            p.arguments = ["-l", "-c", "printf '%s' \"$PATH\""]
+            var env:[String:String] = [:]
+            for key in ["HOME","USER","LOGNAME","SHELL","LANG","TERM"] {
+                if let val = ProcessInfo.processInfo.environment[key] { env[key] = val }
+            }
+            p.environment = env
+            let outPipe = Pipe()
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            let sem = DispatchSemaphore(value:0)
+            p.terminationHandler = { _ in sem.signal() }
+            if (try? p.run()) != nil {
+                var outData = Data()
+                let ioGroup = DispatchGroup()
+                ioGroup.enter()
+                DispatchQueue.global(qos:.utility).async {
+                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    ioGroup.leave()
+                }
+                if sem.wait(timeout:.now() + timeout) == .timedOut {
+                    p.terminate()
+                } else {
+                    _ = ioGroup.wait(timeout:.now() + 0.5)
+                    let rawPath = String(data:outData, encoding:.utf8) ?? ""
+                    dirs = rawPath.split(separator:":").map(String.init).filter { !$0.isEmpty }
+                }
+            }
+        }
+        cacheLock.withLock {
+            cachedShellDirs = dirs
+            cachedShellDirsAt = now
+        }
+        return dirs
+    }
+
+    static func installedAppURL(
+        for backend:Backend,
+        bundleLookup:(String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier:$0) },
+        appDirs:[URL] = FileManager.default.urls(for:.applicationDirectory, in:.allDomainsMask)
+    ) -> URL? {
+        for bid in bundleIdentifiers(for:backend) {
+            if let url = bundleLookup(bid), FileManager.default.fileExists(atPath:url.path) {
+                return url
+            }
+        }
+        let targetName = backend.rawValue.lowercased()
+        let fm = FileManager.default
+        for dir in appDirs {
+            guard let items = try? fm.contentsOfDirectory(at:dir, includingPropertiesForKeys:nil, options:[.skipsHiddenFiles]) else {
+                continue
+            }
+            for item in items where item.pathExtension.lowercased() == "app" {
+                if item.deletingPathExtension().lastPathComponent.lowercased() == targetName {
+                    return item
+                }
             }
         }
         return nil
     }
 
-    static func installedAppPath(
-        for backend:Backend,
-        home:String = NSHomeDirectory(),
-        exists:(String) -> Bool = { FileManager.default.fileExists(atPath:$0) }
+    static func findExecutable(
+        named name:String,
+        insideApp appURL:URL,
+        maxDepth:Int = 4,
+        isExecutable:(String) -> Bool = { FileManager.default.isExecutableFile(atPath:$0) }
     ) -> String? {
-        let candidates:[String]
-        switch backend {
-        case .antigravity:
-            candidates = ["/Applications/Antigravity.app", home+"/Applications/Antigravity.app"]
-        case .codexCLI:
-            candidates = [
-                "/Applications/Codex.app",
-                "/Applications/ChatGPT.app",
-                home+"/Applications/Codex.app",
-                home+"/Applications/ChatGPT.app"
-            ]
-        default:
-            return nil
+        let fm = FileManager.default
+        let resolvedApp = appURL.resolvingSymlinksInPath()
+        for sub in ["Contents/Resources", "Contents/MacOS"] {
+            let root = resolvedApp.appendingPathComponent(sub, isDirectory:true)
+            let baseDepth = root.pathComponents.count
+            guard let enumerator = fm.enumerator(
+                at:root,
+                includingPropertiesForKeys:[.isDirectoryKey, .isRegularFileKey],
+                options:[.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else { continue }
+            for case let url as URL in enumerator {
+                let depth = url.resolvingSymlinksInPath().pathComponents.count - baseDepth
+                if depth > maxDepth {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if url.lastPathComponent == name && isExecutable(url.path) {
+                    return url.path
+                }
+            }
         }
-        return candidates.first(where:exists)
+        return nil
+    }
+
+    static func binary(
+        for backend:Backend,
+        envPath:String? = ProcessInfo.processInfo.environment["PATH"],
+        extraDirs:[String]? = nil,
+        appURL:URL? = nil,
+        useAppScan:Bool = true,
+        isExecutable:(String) -> Bool = { FileManager.default.isExecutableFile(atPath:$0) }
+    ) -> String? {
+        guard let name = cliName(for:backend) else { return nil }
+        var seen = Set<String>()
+        var dirs:[String] = []
+        func addDirs(_ list:[String]) {
+            for d in list where !d.isEmpty && seen.insert(d).inserted {
+                dirs.append(d)
+            }
+        }
+        if let envPath {
+            addDirs(envPath.split(separator:":").map(String.init))
+        }
+        addDirs(extraDirs ?? loginShellPathDirectories())
+        for dir in dirs {
+            let candidate = URL(fileURLWithPath:dir, isDirectory:true).appendingPathComponent(name).path
+            if isExecutable(candidate) { return candidate }
+        }
+        if useAppScan, let resolvedApp = appURL ?? installedAppURL(for:backend) {
+            if let bundled = findExecutable(named:name, insideApp:resolvedApp, isExecutable:isExecutable) {
+                return bundled
+            }
+        }
+        return nil
+    }
+
+    static func installedAppPath(for backend:Backend) -> String? {
+        installedAppURL(for:backend)?.path
     }
 
     static func missingStatusLabel(for backend:Backend, concise:Bool = false) -> String {
-        switch backend {
-        case .antigravity:
-            if installedAppPath(for:.antigravity) != nil {
-                return concise ? "Antigravity app found · install agy CLI" : "App found · needs agy CLI"
-            }
-            return concise ? "Antigravity CLI (agy) not found in PATH" : "Not installed"
-        case .codexCLI:
-            if installedAppPath(for:.codexCLI) != nil {
-                return concise ? "App found · install codex CLI" : "App found · needs codex CLI"
-            }
-            return concise ? "Codex CLI not found" : "Not installed"
-        case .claudeCode:
-            return concise ? "Claude Code CLI (claude) not found in PATH" : "Not installed"
-        default:
-            return "Not installed"
+        guard let cli = cliName(for:backend) else { return "Not installed" }
+        if let appURL = installedAppURL(for:backend) {
+            let appName = appURL.deletingPathExtension().lastPathComponent
+            return concise ? "\(appName) found · install \(cli) CLI" : "App found · needs \(cli) CLI"
         }
+        return concise ? "\(backend.rawValue) CLI (\(cli)) not found in PATH" : "Not installed"
     }
 
     static func defaultModel(for backend:Backend) -> String {
@@ -149,9 +233,10 @@ enum CLILocator {
         switch backend {
         case .antigravity:
             guard binary(for:.antigravity) != nil else {
-                if let appPath = installedAppPath(for:.antigravity) {
-                    let appName = URL(fileURLWithPath:appPath).lastPathComponent
-                    return "\(appName) is installed, but the Antigravity CLI (agy) isn’t installed yet. Install agy into ~/.local/bin/agy or add it to PATH."
+                if let appURL = installedAppURL(for:.antigravity) {
+                    let appName = appURL.lastPathComponent
+                    let cli = cliName(for:.antigravity) ?? "agy"
+                    return "\(appName) is installed, but the \(cli) CLI wasn’t found on your shell PATH. Install \(cli) or add it to PATH."
                 }
                 return "Antigravity CLI (agy) not found."
             }
@@ -161,9 +246,10 @@ enum CLILocator {
             return "Uses your Claude Code subscription (warm stream-json + inline screenshots). Run 'claude auth login' in Terminal if not yet signed in."
         case .codexCLI:
             guard binary(for:.codexCLI) != nil else {
-                if let appPath = installedAppPath(for:.codexCLI) {
-                    let appName = URL(fileURLWithPath:appPath).lastPathComponent
-                    return "\(appName) is installed, but the Codex CLI isn’t found yet. Install Codex CLI or update the app."
+                if let appURL = installedAppURL(for:.codexCLI) {
+                    let appName = appURL.lastPathComponent
+                    let cli = cliName(for:.codexCLI) ?? "codex"
+                    return "\(appName) is installed, but the \(cli) CLI wasn’t found. Install \(cli) or update the app."
                 }
                 return "Codex CLI not found."
             }

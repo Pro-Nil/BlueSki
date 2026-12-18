@@ -972,9 +972,8 @@ final class Panel: NSPanel {
         let state:String
         if CLILocator.binary(for:backend) != nil {
             state = "found · sign-in untested"
-        } else if let appPath = CLILocator.installedAppPath(for:backend) {
+        } else if let appPath = CLILocator.installedAppPath(for:backend), let cliName = CLILocator.cliName(for:backend) {
             let appName = URL(fileURLWithPath:appPath).lastPathComponent
-            let cliName = backend == .antigravity ? "agy" : "codex"
             state = "missing · \(appName) found, install the \(cliName) CLI or add it to PATH"
         } else {
             state = "missing · install the CLI or add it to PATH"

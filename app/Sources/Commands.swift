@@ -477,6 +477,53 @@ enum Command: Equatable {
         return nil
     }
 
+    /// Structural screen-recording intent parser (no brittle full-phrase regex table).
+    static func parseScreenRecording(lower s:String) -> Command? {
+        let tokens = s.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        guard !tokens.isEmpty, tokens.count <= 8 else { return nil }
+        let blockedPreps:Set<String> = ["in","on","with","from","into","using","via","to","of","at","about","and","then"]
+        if tokens.contains(where: blockedPreps.contains) { return nil }
+
+        let articles:Set<String> = ["a","an","the","my"]
+        let verbs:Set<String> = ["start","begin","open","launch","show","take","make","do"]
+        let units:Set<String> = ["s","sec","secs","second","seconds"]
+        func isRecordToken(_ t:String) -> Bool { t == "rec" || t == "record" || t == "recording" || t == "recorder" }
+
+        var hasRecord = false
+        var hasScreen = false
+        var hasVerb = false
+        var duration:Int?
+        for tok in tokens {
+            if isRecordToken(tok) { hasRecord = true; continue }
+            if tok == "screen" { hasScreen = true; continue }
+            if tok == "for" || articles.contains(tok) || units.contains(tok) { continue }
+            if verbs.contains(tok) { hasVerb = true; continue }
+            if let n = Int(tok) {
+                if duration != nil { return nil }
+                duration = n
+                continue
+            }
+            // Match compact duration tokens like "12s" or "8secs".
+            let digits = tok.prefix(while: \.isNumber)
+            let suffix = String(tok.dropFirst(digits.count))
+            if !digits.isEmpty, units.contains(suffix), let n = Int(digits) {
+                if duration != nil { return nil }
+                duration = n
+                continue
+            }
+            return nil
+        }
+
+        guard hasRecord else { return nil }
+        if let secs = duration {
+            return (1...15).contains(secs) ? .recordScreen(secs) : nil
+        }
+        guard hasScreen || (hasVerb && tokens.contains(where: { $0 == "rec" || $0 == "recording" || $0 == "recorder" })) else {
+            return nil
+        }
+        return .openScreenRecorder
+    }
+
     static func parseScreenshotOrFile(_ input:String, lower s:String) -> Command? {
         let folderMap:[String:String] = [
             "open downloads":"Downloads","open my downloads":"Downloads","open downloads folder":"Downloads","open the downloads folder":"Downloads",
@@ -523,17 +570,7 @@ enum Command: Equatable {
             }
         }
 
-        // Screen recording: explicit duration (1–15s) or interactive macOS Screen Recording controls
-        if let rx = try? NSRegularExpression(pattern:#"(?i)^(?:(?:start|begin|take|do)\s+(?:a\s+|the\s+|my\s+)?)?(?:screen\s*(?:rec|record|recording)|(?:rec|record|recording)(?:\s+(?:the|my)\s+screen|\s+screen)?)(?:\s+for)?\s+(\d+)\s*(?:seconds?|secs?|s)?$"#),
-           let m = rx.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)),
-           let numRange = Range(m.range(at:1), in:s),
-           let secs = Int(s[numRange]), (1...15).contains(secs) {
-            return .recordScreen(secs)
-        }
-        if let rx = try? NSRegularExpression(pattern:#"(?i)^(?:(?:start|open|begin|launch|show|take|make|do)\s+(?:a\s+|the\s+|my\s+)?screen\s*(?:rec|record|recording|recorder)|(?:start|begin)\s+(?:a\s+)?(?:screen\s+)?(?:rec|recording)|screen\s*(?:rec|record|recording|recorder)|record(?:\s+(?:the|my))?\s+screen)$"#),
-           rx.firstMatch(in:s, range:NSRange(s.startIndex..., in:s)) != nil {
-            return .openScreenRecorder
-        }
+        if let rec = parseScreenRecording(lower:s) { return rec }
 
         // Copy / move latest screenshot to folder
         if let rx = try? NSRegularExpression(pattern:#"(?i)^(copy|move)\s+(?:the\s+|my\s+)?(?:latest\s+|last\s+|that\s+)?(?:screenshot|it)\s+(?:to|into|in|on)\s+(.+)$"#),

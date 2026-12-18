@@ -1174,8 +1174,7 @@ enum VerificationBadge: String, Equatable, Sendable {
         case .openScreenRecorder:
             clear()
             expanded = false
-            let appURL = URL(fileURLWithPath:"/System/Applications/Utilities/Screenshot.app")
-            if FileManager.default.fileExists(atPath:appURL.path) {
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.apple.screenshot.launcher") {
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = true
                 NSWorkspace.shared.openApplication(at:appURL, configuration:cfg) { [weak self] _, err in
@@ -1189,7 +1188,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                 status = "Opened Screen Recording controls (click Record to start). Or say “record screen for 10 seconds”."
                 return true
             }
-            status = "Screen Recording app not found. Say “record screen for 10 seconds” or press ⌘⇧5."
+            status = "Screen Recording utility unavailable. Say “record screen for 10 seconds” or press ⌘⇧5."
             return false
         case .scrollMore:
             guard let prev = lastScroll, ProcessInfo.processInfo.systemUptime - prev.at <= 15 else {

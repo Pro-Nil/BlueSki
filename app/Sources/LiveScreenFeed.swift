@@ -182,7 +182,7 @@ final class LiveScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private let lock = NSLock()
     private let sampleQueue = DispatchQueue(label: "local.blueski.desktop.framefeed", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private lazy var ciContext = CIContext()
     private var buffer = ChangedFrameBuffer()
     private var stream: SCStream?
     private var activePID: pid_t = 0

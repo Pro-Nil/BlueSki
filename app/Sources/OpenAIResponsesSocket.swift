@@ -21,7 +21,7 @@ final class OpenAIResponsesSocket: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    private lazy var session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
     private var ws: URLSessionWebSocketTask?
     private var openedAt: TimeInterval = 0
     private var activeKeyHash: Int = 0

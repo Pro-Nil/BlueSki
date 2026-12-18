@@ -18,6 +18,7 @@ if ! mkdir -- "$OUT"; then
     exit 1
 fi
 mkdir -p \
+    "$OUT/Casks" \
     "$OUT/app/Sources" \
     "$OUT/app/Resources" \
     "$OUT/assets" \
@@ -54,6 +55,7 @@ for doc in \
     cp "$ROOT/docs/$doc" "$OUT/docs/$doc"
 done
 
+cp "$ROOT/Casks/"*.rb "$OUT/Casks/"
 cp "$ROOT/engine/Cargo.toml" "$ROOT/engine/Cargo.lock" "$ROOT/engine/deny.toml" "$OUT/engine/"
 cp "$ROOT/engine/src/"*.rs "$OUT/engine/src/"
 cp "$ROOT/tests/"*.swift "$OUT/tests/"

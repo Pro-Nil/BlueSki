@@ -94,9 +94,28 @@ Turn on **Private Session** (lock icon in the bar) whenever you do not want Blue
 
 ## Download V1.0.0
 
+### Recommended: Install via Homebrew Cask
+
+If macOS blocks the direct DMG with an Apple verification warning, install via Homebrew instead:
+
+```bash
+brew tap gvbytes/blueski https://github.com/gvbytes/BlueSki
+brew install --cask gvbytes/blueski/blueski
+```
+
+This pulls `Blueski-1.0.0-Mac.dmg`, installs `Blueski.app` into `/Applications`, and clears `com.apple.quarantine` so macOS lets it launch without Gatekeeper complaints. (To uninstall later: `brew uninstall --cask blueski`.)
+
+### Direct DMG / ZIP
+
 Prebuilt `.dmg` and `.zip` packages (with `SHA256SUMS.txt`) are attached to [V1.0.0 Releases](https://github.com/gvbytes/BlueSki/releases/tag/V1.0.0).
 
-Because V1.0.0 is not signed with an Apple Developer ID yet, macOS Gatekeeper will warn on first launch if you download the prebuilt app. Drag **Blueski.app** into `/Applications`, open it once, then go to **System Settings -> Privacy & Security** and click **Open Anyway** (or build locally from source below).
+Because V1.0.0 is not notarized with a paid Apple Developer ID yet, browsers tag downloaded files with `com.apple.quarantine`. If you download the DMG manually, drag **Blueski.app** into `/Applications` and clear the flag once in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Blueski.app
+```
+
+Alternatively, open it once, go to **System Settings -> Privacy & Security**, and click **Open Anyway** (or build locally from source below).
 
 ## Build from source
 

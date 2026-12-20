@@ -26,8 +26,9 @@ struct MacToolResult: Sendable {
     let summary:String
     let path:String?
     let image:CGImage?
-    init(summary:String, path:String? = nil, image:CGImage? = nil) {
-        self.summary = summary; self.path = path; self.image = image
+    let sourceBounds:CGRect?
+    init(summary:String, path:String? = nil, image:CGImage? = nil, sourceBounds:CGRect? = nil) {
+        self.summary = summary; self.path = path; self.image = image; self.sourceBounds = sourceBounds
     }
 }
 
@@ -207,6 +208,104 @@ enum MacTools {
         }
     }
 
+    /// Pick the display matching `targetWindowFrame` (max overlap area), else `cursorPoint`, else index 0.
+    static func selectDisplayIndex(
+        displayFrames:[CGRect],
+        targetWindowFrame:CGRect? = nil,
+        cursorPoint:CGPoint? = nil
+    ) -> Int? {
+        guard !displayFrames.isEmpty else {return nil}
+        if let win = targetWindowFrame, !win.isEmpty {
+            var bestIdx:Int?
+            var bestArea:CGFloat = 0
+            for (idx, frame) in displayFrames.enumerated() {
+                let inter = frame.intersection(win)
+                guard !inter.isNull, !inter.isEmpty else {continue}
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestIdx = idx
+                }
+            }
+            if let bestIdx {return bestIdx}
+        }
+        if let pt = cursorPoint, let idx = displayFrames.firstIndex(where:{$0.contains(pt)}) {
+            return idx
+        }
+        return 0
+    }
+
+    /// Resolve integer capture scale (1× or 2×) for a given `CGDirectDisplayID` from screen descriptors.
+    static func resolvedScale(forDisplayID displayID:UInt32, screens:[(displayID:UInt32, backingScaleFactor:CGFloat)]) -> Int {
+        guard let factor = screens.first(where:{ $0.displayID == displayID })?.backingScaleFactor,
+              factor.isFinite, factor > 0 else {
+            return 2
+        }
+        return max(1, min(2, Int(factor.rounded())))
+    }
+
+    /// Compute an integral top-left pixel crop rect matching `CGImage.cropping(to:)` for normalized 0..1000 inputs.
+    static func cropRect(imageSize:CGSize, normX:Int, normY:Int, normW:Int, normH:Int) -> CGRect {
+        let fw = max(1.0, imageSize.width.rounded(.down))
+        let fh = max(1.0, imageSize.height.rounded(.down))
+        let minDimX = min(16.0, fw)
+        let minDimY = min(16.0, fh)
+        let cx = max(0.0, min(fw - minDimX, fw * CGFloat(min(1000, max(0, normX))) / 1000.0)).rounded(.down)
+        let cy = max(0.0, min(fh - minDimY, fh * CGFloat(min(1000, max(0, normY))) / 1000.0)).rounded(.down)
+        let cw = max(minDimX, min(fw - cx, fw * CGFloat(min(1000, max(10, normW))) / 1000.0)).rounded(.up)
+        let ch = max(minDimY, min(fh - cy, fh * CGFloat(min(1000, max(10, normH))) / 1000.0)).rounded(.up)
+        return CGRect(x:cx, y:cy, width:min(fw - cx, cw), height:min(fh - cy, ch))
+    }
+
+    /// Project a pixel-space crop rect inside an image back to global top-left CG desktop points.
+    static func globalBounds(ofCropRect crop:CGRect, inImageSize imageSize:CGSize, sourceBounds:CGRect) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0 else { return sourceBounds }
+        let sx = sourceBounds.width / imageSize.width
+        let sy = sourceBounds.height / imageSize.height
+        return CGRect(
+            x: sourceBounds.minX + crop.minX * sx,
+            y: sourceBounds.minY + crop.minY * sy,
+            width: crop.width * sx,
+            height: crop.height * sy
+        )
+    }
+
+    /// Convert a top-left pixel coordinate inside a captured/cropped image into a global top-left CG desktop point.
+    static func globalPoint(fromImagePixel pixel:CGPoint, imageSize:CGSize, sourceBounds:CGRect) -> CGPoint {
+        guard imageSize.width > 0, imageSize.height > 0 else { return sourceBounds.origin }
+        let nx = max(0.0, min(1.0, pixel.x / imageSize.width))
+        let ny = max(0.0, min(1.0, pixel.y / imageSize.height))
+        return CGPoint(
+            x: sourceBounds.minX + sourceBounds.width * nx,
+            y: sourceBounds.minY + sourceBounds.height * ny
+        )
+    }
+
+    /// Convert a top-left pixel coordinate inside a captured image into a 0..1000 `NormalizedPoint`.
+    static func normalizedPoint(fromImagePixel pixel:CGPoint, imageSize:CGSize) -> NormalizedPoint? {
+        guard imageSize.width > 0, imageSize.height > 0 else { return nil }
+        let nx = Int((max(0.0, min(1.0, pixel.x / imageSize.width)) * 1000.0).rounded())
+        let ny = Int((max(0.0, min(1.0, pixel.y / imageSize.height)) * 1000.0).rounded())
+        return NormalizedPoint(x:nx, y:ny)
+    }
+
+    private static func pickActiveDisplay(in content:SCShareableContent, targetPID:pid_t?) -> (display:SCDisplay, scale:Int)? {
+        let frames = content.displays.map(\.frame)
+        let winBounds:CGRect? = targetPID.flatMap { WindowReader.firstWindowInfo($0)?.bounds }
+        let cursor = CGEvent(source:nil)?.location
+        guard let idx = selectDisplayIndex(displayFrames:frames, targetWindowFrame:winBounds, cursorPoint:cursor) else {
+            return nil
+        }
+        let chosen = content.displays[idx]
+        let screenInfo = NSScreen.screens.compactMap { s -> (displayID:UInt32, backingScaleFactor:CGFloat)? in
+            guard let id = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else {
+                return nil
+            }
+            return (id, s.backingScaleFactor)
+        }
+        return (chosen, resolvedScale(forDisplayID:chosen.displayID, screens:screenInfo))
+    }
+
     /// Capture a crisp full-screen or active-window screenshot, save it to disk, and optionally copy it to the clipboard.
     static func takeScreenshot(
         windowOnly:Bool = false,
@@ -217,17 +316,22 @@ enum MacTools {
     ) async throws -> MacToolResult {
         guard CGPreflightScreenCaptureAccess() else {throw MacToolError.screenPermission}
         let captured:CGImage
+        let sourceBounds:CGRect?
         if windowOnly, let pid = targetPID {
+            sourceBounds = WindowReader.firstWindowInfo(pid)?.bounds
             captured = try await WindowReader.capture(pid, maxEdge:2400)
         } else {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly:true)
-            guard let display = content.displays.first else {
+            guard let picked = pickActiveDisplay(in:content, targetPID:targetPID) else {
                 throw MacToolError.failed("No active display found.")
             }
-            let filter = SCContentFilter(display:display, excludingWindows:[])
+            sourceBounds = picked.display.frame
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+            let filter = SCContentFilter(display:picked.display, excludingWindows:ownWindows)
             let config = SCStreamConfiguration()
-            config.width = display.width * 2
-            config.height = display.height * 2
+            config.width = picked.display.width * picked.scale
+            config.height = picked.display.height * picked.scale
             config.showsCursor = false
             captured = try await SCScreenshotManager.captureImage(contentFilter:filter, configuration:config)
         }
@@ -269,7 +373,8 @@ enum MacTools {
         return MacToolResult(
             summary:"Saved screenshot to \(shortPath)" + (copyToClipboard ? " and copied to clipboard." : "."),
             path:destURL.path,
-            image:captured
+            image:captured,
+            sourceBounds:sourceBounds
         )
     }
 
@@ -285,24 +390,27 @@ enum MacTools {
     ) async throws -> MacToolResult {
         guard CGPreflightScreenCaptureAccess() else {throw MacToolError.screenPermission}
         let full:CGImage
+        let fullBounds:CGRect?
         if windowOnly, let pid = targetPID {
+            fullBounds = WindowReader.firstWindowInfo(pid)?.bounds
             full = try await WindowReader.capture(pid, maxEdge:2400)
         } else {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly:true)
-            guard let display = content.displays.first else {throw MacToolError.failed("No active display found.")}
-            let filter = SCContentFilter(display:display, excludingWindows:[])
+            guard let picked = pickActiveDisplay(in:content, targetPID:targetPID) else {throw MacToolError.failed("No active display found.")}
+            fullBounds = picked.display.frame
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+            let filter = SCContentFilter(display:picked.display, excludingWindows:ownWindows)
             let config = SCStreamConfiguration()
-            config.width = display.width * 2; config.height = display.height * 2; config.showsCursor = false
+            config.width = picked.display.width * picked.scale; config.height = picked.display.height * picked.scale; config.showsCursor = false
             full = try await SCScreenshotManager.captureImage(contentFilter:filter, configuration:config)
         }
-        let fw = CGFloat(full.width), fh = CGFloat(full.height)
-        let cx = max(0, min(fw - 16, fw * CGFloat(min(1000, max(0, normX))) / 1000.0))
-        let cy = max(0, min(fh - 16, fh * CGFloat(min(1000, max(0, normY))) / 1000.0))
-        let cw = max(16, min(fw - cx, fw * CGFloat(min(1000, max(10, normW))) / 1000.0))
-        let ch = max(16, min(fh - cy, fh * CGFloat(min(1000, max(10, normH))) / 1000.0))
-        guard let cropped = full.cropping(to:CGRect(x:cx, y:cy, width:cw, height:ch)) else {
+        let imageSize = CGSize(width:full.width, height:full.height)
+        let rect = cropRect(imageSize:imageSize, normX:normX, normY:normY, normW:normW, normH:normH)
+        guard let cropped = full.cropping(to:rect) else {
             throw MacToolError.failed("Could not crop selected region.")
         }
+        let croppedBounds = fullBounds.map { globalBounds(ofCropRect:rect, inImageSize:imageSize, sourceBounds:$0) }
 
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
@@ -331,7 +439,7 @@ enum MacTools {
             }
         }
         let shortPath = destURL.path.replacingOccurrences(of:baseHome, with:"~")
-        return MacToolResult(summary:"Cropped region saved to \(shortPath) and copied to clipboard.", path:destURL.path, image:cropped)
+        return MacToolResult(summary:"Cropped region saved to \(shortPath) and copied to clipboard.", path:destURL.path, image:cropped, sourceBounds:croppedBounds)
     }
 
     /// Record a 1–15 second hardware-encoded screen clip to ~/Movies (matching OpenSky's `record`).

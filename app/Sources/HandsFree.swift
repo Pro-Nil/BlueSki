@@ -59,6 +59,7 @@ import Foundation
         }
         handsFree = true;help = false;expanded = false;toastVisible = true
         status = "Listening"
+        VoiceCues.shared.play(.start)
         if Self.continuousFastLoop {
             refreshLiveScreenFeedIfAllowed()
         }
@@ -104,8 +105,7 @@ import Foundation
                                     return
                                 }
                                 if VoiceTurn.isStopCommand(clean) {
-                                    self.liveTurnGeneration = UUID()
-                                    self.status = "Stopped."
+                                    self.cancelLiveAudioTurn("Stopped.")
                                 }
                                 if VoiceTurn.decide(clean, waiting:false) == .stop {
                                     self.stop("Microphone off.")
@@ -123,10 +123,7 @@ import Foundation
                     onInterrupted:{ [weak self] in
                         Task { @MainActor in
                             guard let self, self.liveAudioActive, self.generation == token else {return}
-                            self.liveTurnGeneration = UUID()
-                            self.camera.close()
-                            SpeculativeEngine.shared.cancel()
-                            self.status = "Live Audio · listening…"
+                            self.cancelLiveAudioTurn("Live Audio · listening…")
                         }
                     },
                     onError:{ [weak self] err in
@@ -211,22 +208,36 @@ import Foundation
                             guard let app = self.target, self.canShareWindow(app),
                                   let windowID = WindowReader.firstWindow(app.processIdentifier) else {return redacted}
                             let reactionPID = app.processIdentifier
-                            let rx = self.visionEnabled
-                                ? await FrameGate.waitForReaction(pid:reactionPID, beforeImage:nil, beforeGrid:view.rawGrid, maxWaitMs:240, maxEdge:800)
-                                : nil
+                            var rxImage:CGImage? = nil
+                            var rxChange:FrameChange? = nil
+                            if self.visionEnabled {
+                                if Session.continuousFastLoop, LiveScreenFeed.shared.isStreaming, LiveScreenFeed.shared.latestSequence > 0, let curBID = app.bundleIdentifier {
+                                    LiveScreenFeed.shared.markActionDispatched(quietPeriodMs: ContinuousLoopConfig.defaultQuietPeriodMs)
+                                    let seqBefore = LiveScreenFeed.shared.latestSequence
+                                    if let settled = await LiveScreenFeed.shared.awaitSettledFrame(pid:reactionPID, bundleID:curBID, afterSequence:seqBefore, maxWaitMs:160, maxEdge:800) {
+                                        rxImage = settled.image
+                                        rxChange = settled.sequence > seqBefore ? settled.change : nil
+                                    }
+                                }
+                                if rxImage == nil {
+                                    let rx = await FrameGate.waitForReaction(pid:reactionPID, beforeImage:nil, beforeGrid:view.rawGrid, maxWaitMs:200, maxEdge:800)
+                                    rxImage = rx.image
+                                    rxChange = rx.change
+                                }
+                            }
                             guard self.liveAudioActive, self.generation == token, self.liveTurnGeneration == turnToken, !Task.isCancelled else {
                                 return CodexAppServer.ToolOutcome(success:false, text:"Interrupted.", image:nil)
                             }
                             self.refresh()
                             guard let settledApp = self.target, settledApp.processIdentifier == reactionPID,
                                   self.canShareWindow(settledApp), windowID == WindowReader.firstWindow(reactionPID) else {return redacted}
-                            let reusable = self.visionEnabled ? rx?.image : nil
+                            let reusable = self.visionEnabled ? rxImage : nil
                             let after = try? await self.captureObservation(useCache:false, annotate:true, allowImage:self.visionEnabled, preCapturedImage:reusable)
                             guard self.liveAudioActive, self.generation == token, self.liveTurnGeneration == turnToken, !Task.isCancelled else {
                                 return CodexAppServer.ToolOutcome(success:false, text:"Interrupted.", image:nil)
                             }
                             guard self.canShareWindow(settledApp), windowID == WindowReader.firstWindow(reactionPID) else {return redacted}
-                            let changeNote = rx?.change.map {" · " + $0.summary} ?? ""
+                            let changeNote = rxChange.map {" · " + $0.summary} ?? ""
                             let text = summary + changeNote + (after.map {"\n" + $0.view.evidence(maxControls:45)} ?? "")
                             return CodexAppServer.ToolOutcome(success:allOK, text:text, image:self.visionEnabled ? after?.view.image : nil)
                         }.value
@@ -372,6 +383,16 @@ import Foundation
         }
     }
 
+    func cancelLiveAudioTurn(_ statusText:String) {
+        liveTurnGeneration = UUID()
+        GeminiLiveClient.shared.cancelActiveTurn()
+        RealtimeAudio.shared.flushPlayback()
+        camera.close()
+        SpeculativeEngine.shared.cancel()
+        clear()
+        status = statusText
+    }
+
     func stopNativeRealtimeVoice() {
         liveTurnGeneration = UUID()
         liveVideoTask?.cancel()
@@ -397,6 +418,7 @@ import Foundation
         voice.manualEndOfSpeech = true
         handsFree = true; help = false; expanded = false; toastVisible = true
         status = "Hold to talk…"
+        VoiceCues.shared.play(.start)
         resumeVoice()
     }
     func releasePushToTalk() {
@@ -428,7 +450,7 @@ import Foundation
         liveScrollStepCount = 0
         voiceTask?.cancel();voiceTask = nil
         resetLiveDictation()
-        voice.stop(); listening = false; heard = ""
+        voice.stop(); listening = false; heard = ""; micLevel = 0
     }
     private func handleLiveDictationUpdate(_ words:String, token:UUID) {
         guard executionMode.allowsChanges, handsFree, !busy, pending == nil, channel == nil, !settingsOpen, autoRun, trusted else {return}

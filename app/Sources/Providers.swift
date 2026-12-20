@@ -356,7 +356,7 @@ struct ModelConfig {
                 let isAssistant = msg.role == "assistant"
                 var content:[[String:Any]] = [["type":isAssistant ? "output_text" : "input_text","text":msg.text]]
                 if !isAssistant, let image = msg.image {
-                    guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.82 : 0.80) else {throw AgentError.invalid}
+                    guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.62 : 0.72) else {throw AgentError.invalid}
                     let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
                     content.append(["type":"input_image","image_url":url])
                 }
@@ -381,7 +381,7 @@ struct ModelConfig {
                 } else {
                     var content:[[String:Any]] = [["type":"text","text":msg.text]]
                     if let image = msg.image {
-                        guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.82 : 0.80) else {throw AgentError.invalid}
+                        guard let bytes = WindowReader.jpegData(image, quality:fastLoop ? 0.62 : 0.72) else {throw AgentError.invalid}
                         let url = "data:image/jpeg;base64,"+bytes.base64EncodedString()
                         content.append(["type":"image_url","image_url":["url":url]])
                     }

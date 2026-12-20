@@ -137,9 +137,11 @@ struct Goal {
     var visualHost:String?
     var sentPassages = Set<String>()
     var typingUncertain = false
+    var enforceVisiblePassage = true
     var typingBlocker:String? {
         guard VisualIntent.copyPrompt(request) else {return nil}
         if typingUncertain {return "Input was sent but I couldn’t confirm progress. I stopped to avoid typing twice."}
+        guard enforceVisiblePassage else {return nil}
         return sentPassages.isEmpty ? "The page alone does not complete the task. No visible words have been typed yet." : nil
     }
     var arrowFrames:[String:[UInt8]] = [:]

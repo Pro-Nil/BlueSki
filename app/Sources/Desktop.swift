@@ -247,9 +247,7 @@ struct LiveOverlayBadge: Equatable {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
         for (i,c) in controls.enumerated() {
             let f = NSRect(x:c.frame.minX-5,y:top-c.frame.minY-15,width:26,height:20)
-            let panel = NSPanel(contentRect:f,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-            panel.backgroundColor = .clear; panel.isOpaque = false; panel.level = .floating
-            panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false
+            let panel = makeOverlayPanel(f)
             let label = NSTextField(labelWithString:String(i+1))
             label.alignment = .center; label.textColor = .black
             label.font = .monospacedDigitSystemFont(ofSize:14,weight:.bold)
@@ -258,28 +256,90 @@ struct LiveOverlayBadge: Equatable {
             panel.contentView = label; panel.orderFrontRegardless(); panels.append(panel)
         }
     }
-    /// Show a brief non-interactive visual ring at the screen point (CG top-left coordinates) where Blueski clicked.
+    /// Show a brief animated click-ripple ring at the screen point (CG top-left coordinates) where Blueski acted.
     func flash(at point:CGPoint) {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
-        let size:CGFloat = 34
+        let size:CGFloat = 46
         let f = NSRect(x:point.x - size/2, y:top - point.y - size/2, width:size, height:size)
-        let panel = NSPanel(contentRect:f,styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
-        panel.backgroundColor = .clear; panel.isOpaque = false; panel.level = .floating
-        panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false
+        let panel = makeOverlayPanel(f)
         let view = NSView(frame:NSRect(x:0,y:0,width:size,height:size))
         view.wantsLayer = true
-        view.layer?.cornerRadius = size/2
-        view.layer?.backgroundColor = NSColor(red:0.46,green:0.82,blue:1.0,alpha:0.24).cgColor
-        view.layer?.borderColor = NSColor(red:0.46,green:0.82,blue:1.0,alpha:0.95).cgColor
-        view.layer?.borderWidth = 2.5
+
+        let inner:CGFloat = 24
+        let inset = (size - inner) / 2
+        let ring = CAShapeLayer()
+        ring.frame = CGRect(x:inset, y:inset, width:inner, height:inner)
+        ring.path = CGPath(ellipseIn:CGRect(x:0, y:0, width:inner, height:inner), transform:nil)
+        ring.fillColor = NSColor(red:0.42,green:0.86,blue:1.0,alpha:0.22).cgColor
+        ring.strokeColor = NSColor(red:0.46,green:0.88,blue:1.0,alpha:0.96).cgColor
+        ring.lineWidth = 2.5
+        ring.opacity = 0
+        view.layer?.addSublayer(ring)
+
+        let scale = CABasicAnimation(keyPath:"transform.scale")
+        scale.fromValue = 0.50
+        scale.toValue = 1.75
+        let fade = CABasicAnimation(keyPath:"opacity")
+        fade.fromValue = 0.96
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 0.42
+        group.timingFunction = CAMediaTimingFunction(name:.easeOut)
+        group.isRemovedOnCompletion = false
+        group.fillMode = .forwards
+        ring.add(group, forKey:"ripple")
+
+        if let glow = MetalInkSurface.shared.renderGlowImage(size:96) {
+            let glowLayer = CALayer()
+            glowLayer.frame = view.bounds
+            glowLayer.contents = glow
+            glowLayer.opacity = 0.0
+            view.layer?.insertSublayer(glowLayer, below:ring)
+            let gAnim = CABasicAnimation(keyPath:"opacity")
+            gAnim.fromValue = 0.85
+            gAnim.toValue = 0.0
+            gAnim.duration = 0.38
+            gAnim.timingFunction = CAMediaTimingFunction(name:.easeOut)
+            gAnim.fillMode = .forwards
+            gAnim.isRemovedOnCompletion = false
+            glowLayer.add(gAnim, forKey:"glow")
+        }
+
         panel.contentView = view
         panel.orderFrontRegardless()
         flashPanels.append(panel)
         Task { @MainActor [weak self, weak panel] in
-            try? await Task.sleep(nanoseconds:550_000_000)
+            try? await Task.sleep(nanoseconds:460_000_000)
             if let panel {
                 panel.orderOut(nil)
                 self?.flashPanels.removeAll{$0 === panel}
+            }
+        }
+    }
+
+    private func presentAnimated(_ panel:NSPanel, autoClearAfter:TimeInterval?) {
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        panels.append(panel)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name:.easeOut)
+            panel.animator().alphaValue = 1
+        }
+        guard let autoClearAfter else {return}
+        Task { @MainActor [weak self, weak panel] in
+            try? await Task.sleep(nanoseconds:UInt64(autoClearAfter * 1_000_000_000))
+            guard let panel, let self, self.panels.contains(where:{$0 === panel}) else {return}
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.24
+                panel.animator().alphaValue = 0
+            } completionHandler: { [weak self, weak panel] in
+                Task { @MainActor in
+                    guard let panel else {return}
+                    panel.orderOut(nil)
+                    self?.panels.removeAll{$0 === panel}
+                }
             }
         }
     }
@@ -293,7 +353,7 @@ struct LiveOverlayBadge: Equatable {
     }
 
     /// Draw a sleek floating highlight box over a normalized 0..1000 rectangle inside `bounds` (CG top-left coords).
-    func drawBox(normX:Int, normY:Int, normW:Int, normH:Int, text:String? = nil, in bounds:CGRect) {
+    func drawBox(normX:Int, normY:Int, normW:Int, normH:Int, text:String? = nil, in bounds:CGRect, autoClearAfter:TimeInterval? = nil) {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
         let x = bounds.minX + bounds.width * CGFloat(min(1000, max(0, normX))) / 1000.0
         let y = bounds.minY + bounds.height * CGFloat(min(1000, max(0, normY))) / 1000.0
@@ -308,15 +368,14 @@ struct LiveOverlayBadge: Equatable {
         box.layer?.borderColor = NSColor(red:0.35, green:0.86, blue:1.0, alpha:0.95).cgColor
         box.layer?.borderWidth = 3
         panel.contentView = box
-        panel.orderFrontRegardless()
-        panels.append(panel)
+        presentAnimated(panel, autoClearAfter:autoClearAfter)
         if let text, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-            drawLabel(normX:normX, normY:max(0, normY - 28), text:text, in:bounds)
+            drawLabel(normX:normX, normY:max(0, normY - 28), text:text, in:bounds, autoClearAfter:autoClearAfter)
         }
     }
 
     /// Draw a floating cyan callout badge at a normalized 0..1000 coordinate inside `bounds`.
-    func drawLabel(normX:Int, normY:Int, text:String, in bounds:CGRect) {
+    func drawLabel(normX:Int, normY:Int, text:String, in bounds:CGRect, autoClearAfter:TimeInterval? = nil) {
         let trimmed = String(text.trimmingCharacters(in:.whitespacesAndNewlines).prefix(96))
         guard !trimmed.isEmpty else {return}
         let top = NSScreen.screens.first?.frame.maxY ?? 0
@@ -327,7 +386,8 @@ struct LiveOverlayBadge: Equatable {
         let w = min(360, ceil(sz.width) + 22)
         let h = ceil(sz.height) + 12
         let clampedX = min(max(bounds.minX + 6, px), max(bounds.minX + 6, bounds.maxX - w - 6))
-        let f = NSRect(x:clampedX, y:top - py - h/2, width:w, height:h)
+        let clampedY = min(max(bounds.minY + h / 2 + 4, py), max(bounds.minY + h / 2 + 4, bounds.maxY - h / 2 - 4))
+        let f = NSRect(x:clampedX, y:top - clampedY - h/2, width:w, height:h)
         let panel = makeOverlayPanel(f)
         let container = NSView(frame:NSRect(origin:.zero, size:f.size))
         container.wantsLayer = true
@@ -342,12 +402,11 @@ struct LiveOverlayBadge: Equatable {
         lbl.frame = NSRect(x:10, y:(h - sz.height) / 2 - 1, width:w - 20, height:sz.height + 2)
         container.addSubview(lbl)
         panel.contentView = container
-        panel.orderFrontRegardless()
-        panels.append(panel)
+        presentAnimated(panel, autoClearAfter:autoClearAfter)
     }
 
     /// Draw a sleek cyan pointing arrow/line from (x1,y1) to (x2,y2) in normalized 0..1000 coordinates.
-    func drawLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String? = nil, in bounds:CGRect) {
+    func drawLine(x1:Int, y1:Int, x2:Int, y2:Int, text:String? = nil, in bounds:CGRect, autoClearAfter:TimeInterval? = nil) {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
         let p1 = CGPoint(x:bounds.minX + bounds.width * CGFloat(min(1000, max(0, x1))) / 1000.0,
                          y:bounds.minY + bounds.height * CGFloat(min(1000, max(0, y1))) / 1000.0)
@@ -363,15 +422,14 @@ struct LiveOverlayBadge: Equatable {
         let localEnd = CGPoint(x:p2.x - minX, y:maxY - p2.y)
         let view = ArrowOverlayView(frame:NSRect(origin:.zero, size:f.size), start:localStart, end:localEnd)
         panel.contentView = view
-        panel.orderFrontRegardless()
-        panels.append(panel)
+        presentAnimated(panel, autoClearAfter:autoClearAfter)
         if let text, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-            drawLabel(normX:x1, normY:max(0, y1 - 24), text:text, in:bounds)
+            drawLabel(normX:x1, normY:max(0, y1 - 24), text:text, in:bounds, autoClearAfter:autoClearAfter)
         }
     }
 
     /// Draw a sleek cyan circle annotation around a normalized 0..1000 center & radius (for Guide mode & ink).
-    func drawCircle(normX:Int, normY:Int, normR:Int, text:String? = nil, in bounds:CGRect) {
+    func drawCircle(normX:Int, normY:Int, normR:Int, text:String? = nil, in bounds:CGRect, autoClearAfter:TimeInterval? = nil) {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
         let cx = bounds.minX + bounds.width * CGFloat(min(1000, max(0, normX))) / 1000.0
         let cy = bounds.minY + bounds.height * CGFloat(min(1000, max(0, normY))) / 1000.0
@@ -385,11 +443,17 @@ struct LiveOverlayBadge: Equatable {
         ring.layer?.backgroundColor = NSColor(red:0.22, green:0.78, blue:1.0, alpha:0.10).cgColor
         ring.layer?.borderColor = NSColor(red:0.35, green:0.86, blue:1.0, alpha:0.96).cgColor
         ring.layer?.borderWidth = 3.5
+        if let glow = MetalInkSurface.shared.renderGlowImage(size:96) {
+            let halo = CALayer()
+            halo.frame = ring.bounds
+            halo.contents = glow
+            halo.opacity = 0.65
+            ring.layer?.addSublayer(halo)
+        }
         panel.contentView = ring
-        panel.orderFrontRegardless()
-        panels.append(panel)
+        presentAnimated(panel, autoClearAfter:autoClearAfter)
         if let text, !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
-            drawLabel(normX:normX, normY:max(0, normY - normR - 22), text:text, in:bounds)
+            drawLabel(normX:normX, normY:max(0, normY - normR - 22), text:text, in:bounds, autoClearAfter:autoClearAfter)
         }
     }
 }

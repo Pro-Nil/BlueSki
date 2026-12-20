@@ -537,6 +537,26 @@ enum TaskVerifier {
         }
     }
 
+    /// Format a non-duplicative incomplete/attention message when `status` already carries the "Needs attention" badge.
+    static func formatIncompleteReply(reason:String, finalReply:String) -> String {
+        let cleanReason = reason.trimmingCharacters(in:.whitespacesAndNewlines)
+        let cleanReply = finalReply.trimmingCharacters(in:.whitespacesAndNewlines)
+        if cleanReply.isEmpty {
+            if cleanReason.isEmpty {return "Couldn't verify completion."}
+            if cleanReason.count <= 28 && !cleanReason.contains(".") {
+                return "Couldn't verify completion (\(cleanReason))."
+            }
+            return cleanReason
+        }
+        if cleanReason.isEmpty || cleanReason == "reported incomplete" {
+            return cleanReply
+        }
+        if cleanReply.lowercased().contains(cleanReason.lowercased()) {
+            return cleanReply
+        }
+        return "\(cleanReply) (\(cleanReason))"
+    }
+
     /// Detect replies that indicate inability, a blocker, or a question rather than task completion.
     static func isIncompleteOrRefusalReply(_ reply:String) -> Bool {
         let low = reply.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)

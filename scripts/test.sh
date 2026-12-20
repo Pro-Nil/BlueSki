@@ -16,7 +16,8 @@ COMMON_APP_FILES=(
     StreamPlanner.swift LocalModels.swift AppNotesAndRoutines.swift OnboardingAndUpdater.swift
     BlueskiLogo.swift Agent.swift Planner.swift SpeechOutput.swift Providers.swift
     HarnessBrains.swift CodexAppServer.swift ReflexEngine.swift Bridge.swift
-    LiveScreenFeed.swift FastActionDSL.swift OpenAIResponsesSocket.swift ContinuousLoopController.swift
+    LiveScreenFeed.swift ScreenVideoEncoder.swift MetalInkOverlay.swift FastActionDSL.swift OpenAIResponsesSocket.swift ContinuousLoopController.swift
+    SoundTriggers.swift VoiceCues.swift
 )
 
 APP_FILES=()
@@ -34,7 +35,7 @@ echo "==> Running Commands tests"
 swiftc "${SWIFT_FLAGS[@]}" "$SRC/Commands.swift" "$SRC/Browser.swift" "$SRC/Keys.swift" "$SRC/ReflexEngine.swift" "$SRC/Intelligence.swift" "$SRC/FrameGate.swift" "$SRC/KeychainStore.swift" "$SRC/MacTools.swift" "$TESTS/Tests.swift" -o "$dir/commands"
 "$dir/commands"
 echo "==> Running Input tests"
-swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/Keys.swift" "$SRC/Input.swift" "$TESTS/InputTests.swift" -o "$dir/events"
+swiftc "${SWIFT_FLAGS[@]}" "$SRC/Desktop.swift" "$SRC/MetalInkOverlay.swift" "$SRC/Keys.swift" "$SRC/Input.swift" "$TESTS/InputTests.swift" -o "$dir/events"
 "$dir/events"
 if [[ "${1:-}" == "--ui" ]]; then
     echo "==> Running AppKit UI tests"

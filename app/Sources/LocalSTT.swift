@@ -595,6 +595,7 @@ enum EarlySpeechGate {
     private var transcriptText = ""
     private var draining = false
     var manualEndOfSpeech = false
+    var onLevel:((Double)->Void)?
 
     private final class AudioBufferState: @unchecked Sendable {
         let lock = NSLock()
@@ -713,6 +714,7 @@ enum EarlySpeechGate {
         earlySnapshotBytes = 0
         earlyValid = false
         draining = false
+        onLevel?(0)
     }
 
     private func deliver(_ result:VoiceResult) {
@@ -732,6 +734,8 @@ enum EarlySpeechGate {
         earlyTask = nil
         earlyValid = false
         closeMic()
+        onLevel?(0)
+        VoiceCues.shared.play(.end)
 
         let snap = audioState.snapshot()
         audioState.clearEarly()
@@ -805,12 +809,21 @@ enum EarlySpeechGate {
         bufState.reset()
         let watch = MicrophoneAudioWatchBox()
         var lastOnsetTrigger:TimeInterval = 0
+        var lastLevelEmit:TimeInterval = 0
         watch.start()
         input.installTap(onBus:0, bufferSize:1024, format:hwFormat) { [weak self] buf, _ in
             guard let pcm = PCM16Codec.convert(buf, converter:converter, targetFormat:targetFormat), !pcm.isEmpty else {return}
             watch.pcm()
             let nowUptime = ProcessInfo.processInfo.systemUptime
-            let (voiced, db, floorDb) = bufState.evaluateEnergy(PCM16Codec.meanSquareFloat(buf), now: nowUptime)
+            let energy = PCM16Codec.meanSquareFloat(buf)
+            if let energy, nowUptime - lastLevelEmit >= 0.048 {
+                lastLevelEmit = nowUptime
+                let lvl = AudioLevelNormalizer.normalized(meanSquare:energy)
+                DispatchQueue.main.async {
+                    if self?.id == token { self?.onLevel?(lvl) }
+                }
+            }
+            let (voiced, db, floorDb) = bufState.evaluateEnergy(energy, now: nowUptime)
             let activeSpeech = bufState.append(pcm, voiced:voiced, db:db, floorDb:floorDb)
             if activeSpeech {
                 if nowUptime - lastOnsetTrigger >= 0.35 {
@@ -939,6 +952,13 @@ enum EarlySpeechGate {
         didSet {
             apple.manualEndOfSpeech = manualEndOfSpeech
             local.manualEndOfSpeech = manualEndOfSpeech
+        }
+    }
+
+    var onLevel:((Double)->Void)? = nil {
+        didSet {
+            apple.onLevel = onLevel
+            local.onLevel = onLevel
         }
     }
 

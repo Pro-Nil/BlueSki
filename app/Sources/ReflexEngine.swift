@@ -72,6 +72,7 @@ final class ReflexEngine: @unchecked Sendable {
     private let ttlSeconds:TimeInterval
     private var entries:[LearnedReflex] = []
     private var _enabledOverride:Bool? = nil
+    private var lastHitPersistAt:TimeInterval = 0
 
     /// Only true polite/article fillers are stripped. Every noun, verb, preposition, name,
     /// number, and target entity is preserved verbatim so cross-entity collisions are impossible.
@@ -81,6 +82,17 @@ final class ReflexEngine: @unchecked Sendable {
 
     private static let allowedStepKinds:Set<String> = [
         "open","visit","clickLabel","clickXY","doubleClickXY","rightClickXY","key","scroll"
+    ]
+
+    private static let emailRegex = try! NSRegularExpression(pattern:#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
+    private static let tokenRegex = try! NSRegularExpression(pattern:#"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{12,}|ghp_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{12,})"#)
+    // Match `\p{N}{5,}` to preserve Foundation `String.range(of: #"\d{5,}"#, options: .regularExpression)` behavior
+    // across Unicode decimal digits (e.g. Arabic-Indic, Devanagari, fullwidth) as well as Roman/superscript numerals.
+    private static let digitsRegex = try! NSRegularExpression(pattern:#"\p{N}{5,}"#)
+    private static let secretWords = [
+        "password","passcode","otp","pin code","cvv","ssn","social security",
+        "credit card","debit card","api key","secret key","bearer ","private key",
+        "bank account","routing number"
     ]
 
     init(storagePath:String? = nil, ttlSeconds:TimeInterval = 14 * 24 * 3600) {
@@ -129,16 +141,19 @@ final class ReflexEngine: @unchecked Sendable {
     }
 
     /// Rejects personal/credential/secret patterns so sensitive text is never persisted to disk.
+    /// Pre-checks avoid compiling or invoking regexes on ordinary commands (hot path for `ReflexEngine.match`).
     static func containsSensitiveText(_ raw:String) -> Bool {
         let low = raw.lowercased()
-        let secretWords = ["password","passcode","otp","pin code","cvv","ssn","social security","credit card","debit card","api key","secret key","bearer ","private key","bank account","routing number"]
         if secretWords.contains(where:{low.contains($0)}) {return true}
-        // Email address pattern
-        if raw.range(of:#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, options:.regularExpression) != nil {return true}
-        // API key / token prefixes
-        if raw.range(of:#"\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{12,}|ghp_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|eyJ[A-Za-z0-9_-]{12,})"#, options:.regularExpression) != nil {return true}
-        // Long digit sequences (phone numbers, cards, OTPs >= 5 digits)
-        if raw.range(of:#"\d{5,}"#, options:.regularExpression) != nil {return true}
+        let hasAt = raw.utf8.contains(64)
+        // Include non-ASCII bytes so Unicode digits/numerals never bypass the pre-check.
+        let hasDigitCandidate = raw.utf8.contains(where:{($0 >= 48 && $0 <= 57) || $0 >= 0x80})
+        let hasTokenLead = raw.contains("sk-") || raw.contains("AIza") || raw.contains("ghp_") || raw.contains("xox") || raw.contains("eyJ")
+        guard hasAt || hasDigitCandidate || hasTokenLead else {return false}
+        let range = NSRange(raw.startIndex..<raw.endIndex, in:raw)
+        if hasAt && emailRegex.firstMatch(in:raw, range:range) != nil {return true}
+        if hasTokenLead && tokenRegex.firstMatch(in:raw, range:range) != nil {return true}
+        if hasDigitCandidate && digitsRegex.firstMatch(in:raw, range:range) != nil {return true}
         return false
     }
 
@@ -202,7 +217,10 @@ final class ReflexEngine: @unchecked Sendable {
                 entries[idx].hits += 1
                 entries[idx].lastUsed = now
                 let hit = entries[idx]
-                persistLocked()
+                if pruned || (now - lastHitPersistAt) >= 2.0 {
+                    lastHitPersistAt = now
+                    persistLocked()
+                }
                 return hit
             }
             return entries[idx]

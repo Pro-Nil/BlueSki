@@ -34,6 +34,7 @@ import SwiftUI
 
         help = false; clear(); forget(); text = ""; steps = []
         var newGoal = Goal(request:request, previous:privateSession ? [] : conversation)
+        newGoal.enforceVisiblePassage = !unleashed
         newGoal.taskContextBlock = privateSession ? "" : taskContext.promptBlock()
         goal = newGoal
         busy = true
@@ -106,6 +107,10 @@ import SwiftUI
                 endGoal(label, response:nil, remember:true)
             } catch is CancellationError {
                 return
+            } catch is CodexAppServerUnavailableError {
+                guard token == generation else {return}
+                status = "Codex · switching to exec mode…"
+                continueGoal()
             } catch {
                 guard token == generation else {return}
                 if useFastLocal && provider.ready {
@@ -131,6 +136,7 @@ import SwiftUI
         help = false; clear(); forget(); text = ""; steps = []
         expanded = false; toastVisible = true
         var newGoal = Goal(request:request, previous:privateSession ? [] : conversation)
+        newGoal.enforceVisiblePassage = !unleashed
         newGoal.taskContextBlock = privateSession ? "" : taskContext.promptBlock()
         goal = newGoal
         busy = true
@@ -167,6 +173,7 @@ import SwiftUI
         help = false; clear();forget();text = "";steps = []
         ActionJournal.shared.beginTask(command:request, priorBundleID:target?.bundleIdentifier, priorAppName:name)
         var newGoal = Goal(request:request, previous:privateSession ? [] : conversationMemory.contextItems)
+        newGoal.enforceVisiblePassage = !unleashed
         newGoal.taskContextBlock = privateSession ? "" : taskContext.promptBlock()
         newGoal.reflexApp = name
         newGoal.reflexHost = activeHost
@@ -237,13 +244,22 @@ import SwiftUI
             outputTitle = wasPausedQuestion ? "BLUESKI  ·  PAUSED Q&A" : ("BLUESKI  ·  "+provider.backend.rawValue.uppercased())
             output = response
             if !quiet {
-                if response.count > 65 || wasPausedQuestion {expanded = true} else if !expanded {flashToast(duration:3.2)}
+                let expandForReply = (badge == .needsAttention)
+                    ? (response.count > 120 || response.contains("\n"))
+                    : (response.count > 65)
+                if expandForReply || wasPausedQuestion {expanded = true} else if !expanded {flashToast(duration:badge == .needsAttention ? 4.5 : 3.2)}
             }
         } else if !expanded {
             flashToast()
         }
-        if quiet {toastTask?.cancel(); toastVisible = false; resumeVoice()}
-        else if let response {speakReply(response)} else {resumeVoice()}
+        if quiet {toastTask?.cancel(); toastVisible = false; VoiceCues.shared.play(.done); resumeVoice()}
+        else if let response {
+            VoiceCues.shared.play(badge == .needsAttention ? .error : .done)
+            speakReply(response)
+        } else {
+            if badge == .needsAttention { VoiceCues.shared.play(.error) }
+            resumeVoice()
+        }
     }
 
     /// Surface asynchronous verification results transparently without interrupting newer user commands:
@@ -329,7 +345,7 @@ import SwiftUI
 
         if detailed && rawImage != nil {
             guard id == WindowReader.firstWindow(pid), !WindowReader.excluded(app.bundleIdentifier),
-                  !secure, !reading || canShareWindow(app) else {throw AgentError.changed}
+                  !secure, unleashed || !reading || canShareWindow(app) else {throw AgentError.changed}
             if let current:AXUIElement = attr(root,"AXFocusedUIElement"),
                (attr(current,"AXSubrole") as String? == "AXSecureTextField" || attr(current,"AXRole") as String? == "AXSecureTextField") {
                 throw InputFailure.secure
@@ -420,7 +436,7 @@ import SwiftUI
                 let appNoteBlock = AppNotesStore.shared.promptBlock(forBundleID:target?.bundleIdentifier, privateSession:privateSession)
                 let startPrompt = """
                 \(modePrefix)\(cameraPrefix)\(onsetNote)\(partialNote)\(ctxPrefix)User request: \(task.request.prefix(650))\(appNoteBlock)
-                \(initView.evidence(maxControls:60))
+                \(initView.evidence(maxControls:45))
                 """
                 let modelID = provider.effectiveModel
                 let useFast = provider.fastTier
@@ -441,6 +457,8 @@ import SwiftUI
                     var reflexEligible:Bool
                     var lastRawImage:CGImage?
                     var lastRawGrid:[UInt8]?
+                    var lastSentWindowID:CGWindowID?
+                    var lastSentHadImage:Bool
                     var totalDispatchMs = 0
                     var totalSettleMs = 0
                     var sawPixelChange = false
@@ -452,7 +470,7 @@ import SwiftUI
                     var fileOpsLog:[FileOpRecord] = []
                     var lastOpenedApp:String? = nil
                     init(found:[Control], window:AXUIElement?, view:Observation, reflexEligible:Bool, rawImage:CGImage?, rawGrid:[UInt8]?) {
-                        self.found = found; self.window = window; self.view = view; self.reflexEligible = reflexEligible; self.lastRawImage = rawImage; self.lastRawGrid = rawGrid
+                        self.found = found; self.window = window; self.view = view; self.reflexEligible = reflexEligible; self.lastRawImage = rawImage; self.lastRawGrid = rawGrid; self.lastSentWindowID = view.captureID; self.lastSentHadImage = view.image != nil
                     }
                 }
                 let canLearn = modeSnapshot == .drive && task.localLaunchMs == nil && cameraImage == nil && !privateSession && !VisualIntent.copyPrompt(task.request) && !Planner.isPureQuestion(task.request) && !Planner.isLocateQuery(task.request) && !Command.isGenerativeWrite(task.request) && !Command.isContextDependent(task.request)
@@ -655,7 +673,7 @@ import SwiftUI
                                 skippedSteps = Array(batchSteps.dropFirst(idx+1))
                                 break
                             }
-                            if case .type = command, beforeView.readingPrompt {
+                            if case .type = command, !session.unleashed, beforeView.readingPrompt {
                                 skippedSteps = Array(batchSteps.dropFirst(idx+1))
                                 break
                             }
@@ -737,8 +755,19 @@ import SwiftUI
                             ? "\nPartial typing receipt on screen: \"\(session.goal?.partialTypedPrefix ?? "")\"."
                             : ""
                         if let updated {
-                            let text = "\(feedback)\(partialNote)\n\(updated.view.evidence(maxControls:60))"
-                            return CodexAppServer.ToolOutcome(success:allSucceeded, text:text, image:updated.view.image, done:false)
+                            let visualInput = executedSlice.contains { ["type","key","click","click_xy","double_click_xy","right_click_xy"].contains($0.action) }
+                            let gridsMatch:Bool = {
+                                guard let b = beforeView.rawGrid, let a = updated.view.rawGrid,
+                                      b.count == FrameGate.cols * FrameGate.rows, a.count == b.count else {return false}
+                                return FrameGate.diff(before:b, after:a) == nil
+                            }()
+                            let unchangedFrame = !changedScreen && !visualInput && reaction?.change == nil && gridsMatch && state.lastSentHadImage && updated.view.captureID != nil && state.lastSentWindowID == updated.view.captureID && !onlyHUD
+                            let text = "\(feedback)\(partialNote)\(unchangedFrame ? "\n(Screen unchanged since previous frame.)" : "")\n\(updated.view.evidence(maxControls:45))"
+                            if !unchangedFrame {
+                                state.lastSentWindowID = updated.view.captureID
+                                state.lastSentHadImage = updated.view.image != nil
+                            }
+                            return CodexAppServer.ToolOutcome(success:allSucceeded, text:text, image:unchangedFrame ? nil : updated.view.image, done:false)
                         }
                         return CodexAppServer.ToolOutcome(success:allSucceeded, text:feedback + partialNote, image:nil, done:false)
                     }
@@ -946,7 +975,7 @@ import SwiftUI
                         let recoveryPrompt = """
                         Verification check: the goal "\(task.request.prefix(400))" does not look complete yet (\(why)).
                         Inspect the attached current state carefully. Finish any remaining steps using `desktop` or `files`, or explain honestly what is blocking completion.
-                        \(state.view.evidence(maxControls:60))
+                        \(state.view.evidence(maxControls:45))
                         """
                         status = "\(engineLabel) · recovering…"
                         let (recReply, recRounds):(String, Int)
@@ -1123,9 +1152,7 @@ import SwiftUI
                 let tag = elapsedTag()
                 if (modeSnapshot.allowsChanges && goal?.typingBlocker != nil) || (mutatingTurn && (verdict.isIncomplete || state.hasUnfinishedTruncation || state.hadFailures || TaskVerifier.isIncompleteOrRefusalReply(finalReply))) {
                     let why = state.hasUnfinishedTruncation ? "steps skipped" : state.hadFailures ? "action failed" : (verdict.isIncomplete ? verdict.reason : "reported incomplete")
-                    let reply = finalReply.isEmpty
-                        ? "I couldn't verify completion (\(why))."
-                        : "Needs attention (\(why)) · \(finalReply)"
+                    let reply = TaskVerifier.formatIncompleteReply(reason:why, finalReply:finalReply)
                     endGoal("Needs attention · \(engineLabel)\(tag)", response:reply, remember:false, badge:.needsAttention)
                 } else {
                     let reply = finalReply.isEmpty ? (rounds > 0 ? "Done." : "Ready.") : finalReply
@@ -1148,6 +1175,14 @@ import SwiftUI
                 }
             } catch is CancellationError {
                 return
+            } catch is CodexAppServerUnavailableError {
+                guard token == generation else {return}
+                if !useGeminiLive && (goal?.actionsCompleted ?? 0) == 0 {
+                    status = "Codex · switching to exec mode…"
+                    continueGoal()
+                } else {
+                    endGoal("Codex app-server is unavailable. Try again or upgrade Codex CLI.")
+                }
             } catch {
                 if token == generation {
                     let safe = SecretRedactor.redact(error.localizedDescription, extraSecrets:[provider.secret])
@@ -1578,7 +1613,7 @@ import SwiftUI
                         return .replanNextRound
                     }
                     if case .wait = command {return .replanNextRound}
-                    if case .type = command, view.readingPrompt {
+                    if case .type = command, !unleashed, view.readingPrompt {
                         goal?.reflexEligible = false
                         return .replanNextRound
                     }
@@ -1604,7 +1639,7 @@ import SwiftUI
 
                 // True streaming execution path: act on each validated step the millisecond it finishes streaming from the LLM!
                 var shouldUseStreaming = false
-                if decide == nil && (StreamPlanner.supportsStreaming(provider.backend) || provider.backend == .antigravity) {
+                if decide == nil && (StreamPlanner.supportsStreaming(provider.backend) || provider.backend == .antigravity || provider.backend == .claudeCode) {
                     let routedTier = ModelRouter.route(
                         request: currentTask.request,
                         isDirectLocal: false,
@@ -1644,6 +1679,15 @@ import SwiftUI
                     let streamResult:(note:String, emitted:Int)
                     if provider.backend == .antigravity {
                         streamResult = try await StreamPlanner.streamAntigravity(
+                            model: provider.effectiveModel,
+                            system: sysPrompt,
+                            context: ctxPrompt,
+                            actions: allowed,
+                            image: view.image,
+                            onStep: streamStepHandler
+                        )
+                    } else if provider.backend == .claudeCode {
+                        streamResult = try await StreamPlanner.streamClaude(
                             model: provider.effectiveModel,
                             system: sysPrompt,
                             context: ctxPrompt,

@@ -18,9 +18,16 @@ import SwiftUI
     }
 
     @ObservedObject var s: Session
-    @AppStorage("speechPace") private var speechPace = SpeechPace.relaxed.rawValue
+    @ObservedObject private var soundStore = SoundTriggerStore.shared
+    @ObservedObject private var soundMonitor = SoundTriggerMonitor.shared
+    @AppStorage("speechPace") private var speechPace = SpeechPace.quick.rawValue
+    @State private var soundFilter = ""
+    @State private var selectedSoundID = ""
+    @State private var newTriggerAction = ""
+    @State private var newTriggerConfidence = 0.65
     @AppStorage("sttEngine") private var sttEngine = STTEngineKind.apple.rawValue
     @AppStorage("semanticPauses") private var semanticPauses = true
+    @AppStorage(VoiceCues.enabledKey) private var voiceCuesEnabled = true
     @AppStorage("windowWatch") private var windowWatch = false
     @AppStorage("nativeRealtimeVoice") private var nativeRealtimeVoice = false
     @AppStorage("liveMediaConsentAccepted") private var liveMediaConsentAccepted = false
@@ -662,6 +669,133 @@ import SwiftUI
                     subtitle: "Skip routine confirmations. Keep answers, approvals and errors visible.",
                     isOn: $s.quietActions
                 )
+                hairline()
+                toggleRow(
+                    "Voice cues",
+                    subtitle: "Play subtle start, stop, done, and alert chimes for voice interactions.",
+                    isOn: $voiceCuesEnabled
+                )
+            }
+
+            soundTriggersCard
+        }
+    }
+
+    private var soundTriggersCard: some View {
+        let allSounds = SoundTriggerCatalog.allIdentifiers()
+        let query = soundFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredSounds = query.isEmpty
+            ? allSounds
+            : allSounds.filter {
+                $0.lowercased().contains(query) || SoundTriggerCatalog.displayName(for: $0).lowercased().contains(query)
+            }
+        let pickerSelection = filteredSounds.contains(selectedSoundID) ? selectedSoundID : (filteredSounds.first ?? "")
+
+        return card {
+            VStack(alignment: .leading, spacing: 8) {
+                toggleRow(
+                    "Sound triggers (on-device)",
+                    subtitle: "Run any command when macOS hears a chosen sound (0 audio uploaded)",
+                    isOn: Binding(
+                        get: { soundStore.enabled },
+                        set: { on in
+                            soundStore.enabled = on
+                            soundMonitor.attach(session: s)
+                            if on { soundMonitor.start() } else { soundMonitor.stop() }
+                        }
+                    )
+                )
+
+                if soundMonitor.running || !soundMonitor.statusMessage.isEmpty {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(soundMonitor.running ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+                        if soundMonitor.running && !soundMonitor.lastHeardID.isEmpty {
+                            Text("Heard: \(SoundTriggerCatalog.displayName(for: soundMonitor.lastHeardID)) (\(Int((soundMonitor.lastHeardConfidence * 100).rounded()))%)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.68))
+                        } else {
+                            Text(soundMonitor.statusMessage)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(soundMonitor.running ? .white.opacity(0.58) : Color.orange)
+                        }
+                        Spacer()
+                    }
+                }
+
+                if !soundStore.rules.isEmpty {
+                    hairline()
+                    ForEach(soundStore.rules) { rule in
+                        HStack(spacing: 6) {
+                            Toggle("", isOn: Binding(
+                                get: { rule.enabled },
+                                set: { val in
+                                    soundStore.setRuleEnabled(id: rule.id, enabled: val)
+                                    soundMonitor.syncWithPreferences()
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(SoundTriggerCatalog.displayName(for: rule.soundIdentifier))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                Text(rule.actionPrompt)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.white.opacity(0.58))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button {
+                                soundStore.remove(id: rule.id)
+                                soundMonitor.syncWithPreferences()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                hairline()
+
+                HStack(spacing: 6) {
+                    glassField("Filter \(allSounds.count) sounds…", text: $soundFilter)
+                        .frame(maxWidth: 140)
+                    Picker("", selection: Binding(
+                        get: { pickerSelection },
+                        set: { selectedSoundID = $0 }
+                    )) {
+                        ForEach(filteredSounds.prefix(60), id: \.self) { id in
+                            Text(SoundTriggerCatalog.displayName(for: id)).tag(id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity)
+                }
+
+                HStack(spacing: 6) {
+                    glassField("Command to run when heard…", text: $newTriggerAction)
+                    Button("Add") {
+                        let chosen = pickerSelection
+                        let action = newTriggerAction.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !chosen.isEmpty, !action.isEmpty else { return }
+                        soundStore.add(soundIdentifier: chosen, actionPrompt: action, minConfidence: newTriggerConfidence)
+                        soundStore.enabled = true
+                        soundMonitor.attach(session: s)
+                        soundMonitor.start()
+                        newTriggerAction = ""
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(mint)
+                    .disabled(pickerSelection.isEmpty || newTriggerAction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
         }
     }

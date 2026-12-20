@@ -6,12 +6,14 @@ enum VoiceResult {
 }
 @MainActor protocol SpeechSource: AnyObject {
     var manualEndOfSpeech:Bool {get set}
+    var onLevel:((Double)->Void)? {get set}
     func stop()
     func finishNow()
     func start(update:@escaping (String)->Void, finished:@escaping (VoiceResult)->Void) async
 }
 extension SpeechSource {
     var manualEndOfSpeech:Bool {get {false} set {}}
+    var onLevel:((Double)->Void)? {get {nil} set {}}
     func finishNow() {}
 }
 
@@ -46,7 +48,7 @@ struct SpeechTranscript {
 enum SpeechPace:String, CaseIterable {
     case quick = "Quick", relaxed = "Relaxed", long = "Long"
     static var selected:Self {
-        Self(rawValue:UserDefaults.standard.string(forKey:"speechPace") ?? "") ?? .relaxed
+        Self(rawValue:UserDefaults.standard.string(forKey:"speechPace") ?? "") ?? .quick
     }
 }
 
@@ -77,6 +79,7 @@ enum SpeechPace:String, CaseIterable {
     }
     private var activeFinished:((VoiceResult)->Void)?
     var manualEndOfSpeech = false
+    var onLevel:((Double)->Void)?
 
     static func activeLocaleIdentifier() -> String {
         UserDefaults.standard.string(forKey:"speechLocale") ?? "en-US"
@@ -103,6 +106,7 @@ enum SpeechPace:String, CaseIterable {
         activeFinished = nil
         transcript = SpeechTranscript()
         draining = false
+        onLevel?(0)
     }
 
     private func deliver(_ result:VoiceResult? = nil) {
@@ -113,9 +117,9 @@ enum SpeechPace:String, CaseIterable {
     }
 
     // Stop taking audio immediately, letting Apple Speech finalize buffered trailing words.
-    // Push-to-Talk release allows up to 800 ms; hands-free auto-commit uses a brisk 250 ms tail drain.
+    // Push-to-Talk uses VoiceDrainPolicy so stalled `isFinal` stops costing 800 ms; hands-free keeps 250 ms.
     func finishNow() {
-        finishNow(maxDrainMs:800)
+        finishNow(maxDrainMs:VoiceDrainPolicy.pttMaxDrainMs)
     }
 
     func finishNow(maxDrainMs:UInt64) {
@@ -129,12 +133,28 @@ enum SpeechPace:String, CaseIterable {
         checkTask?.cancel()
         timer?.cancel()
         closeMic()
+        onLevel?(0)
+        VoiceCues.shared.play(.end)
         request?.endAudio()
         let token = id
+        let releasedAt = ProcessInfo.processInfo.systemUptime
         finishTimer = Task { [weak self] in
-            try? await Task.sleep(nanoseconds:maxDrainMs * 1_000_000)
-            guard !Task.isCancelled, let self, self.id == token else {return}
-            self.deliver()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds:35_000_000)
+                guard !Task.isCancelled, let self, self.id == token else {return}
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsedMs = UInt64(max(0, ((now - releasedAt) * 1000.0).rounded()))
+                let quietMs = UInt64(max(0, (Date().timeIntervalSince(self.lastChange) * 1000.0).rounded()))
+                if VoiceDrainPolicy.shouldDeliver(
+                    elapsedMs: elapsedMs,
+                    quietSinceLastPartialMs: quietMs,
+                    maxDrainMs: maxDrainMs,
+                    hasTranscript: !self.transcript.text.isEmpty
+                ) {
+                    self.deliver()
+                    return
+                }
+            }
         }
     }
 
@@ -167,11 +187,20 @@ enum SpeechPace:String, CaseIterable {
         let watch = MicrophoneAudioWatchBox()
         let escapeBox = SteadyNoiseEscapeBox()
         var lastOnsetTrigger:TimeInterval = 0
+        var lastLevelEmit:TimeInterval = 0
         watch.start()
         node.installTap(onBus:0,bufferSize:1024,format:format) { [weak self] buf,_ in
             route.append(buf)
             if buf.frameLength > 0 { watch.pcm() }
             if let meanSq = PCM16Codec.meanSquareFloat(buf) {
+                let nowLevel = ProcessInfo.processInfo.systemUptime
+                if nowLevel - lastLevelEmit >= 0.048 {
+                    lastLevelEmit = nowLevel
+                    let lvl = AudioLevelNormalizer.normalized(meanSquare:meanSq)
+                    DispatchQueue.main.async {
+                        if self?.id == token { self?.onLevel?(lvl) }
+                    }
+                }
                 let threshold = max(0.000035, noise.floor * 2.8)
                 if meanSq > threshold {
                     let db = SteadyNoiseEscape.dBFS(meanSquare: Double(meanSq))
@@ -293,25 +322,22 @@ enum VoiceTurn {
         guard cleaned.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return "" }
         return cleaned
     }
-    static func isStopCommand(_ raw: String) -> Bool {
+    private static func normalizedCommandPhrase(_ raw: String) -> String {
         var q = cleanTranscript(raw).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:"))
         while q.hasPrefix("please ") { q = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
         while q.hasSuffix(" please") { q = String(q.dropLast(7)).trimmingCharacters(in: .whitespaces) }
-        return abortCommands.contains(q)
+        return q
+    }
+    static func isStopCommand(_ raw: String) -> Bool {
+        abortCommands.contains(normalizedCommandPhrase(raw))
     }
 
     static func isPauseCommand(_ raw: String) -> Bool {
-        var q = cleanTranscript(raw).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:"))
-        while q.hasPrefix("please ") { q = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
-        while q.hasSuffix(" please") { q = String(q.dropLast(7)).trimmingCharacters(in: .whitespaces) }
-        return ["pause","pause it","pause task","hold on","wait","wait a second","wait a sec","one second","hang on"].contains(q)
+        ["pause","pause it","pause task","hold on","wait","wait a second","wait a sec","one second","hang on"].contains(normalizedCommandPhrase(raw))
     }
 
     static func isResumeCommand(_ raw: String) -> Bool {
-        var q = cleanTranscript(raw).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!?,;:"))
-        while q.hasPrefix("please ") { q = String(q.dropFirst(7)).trimmingCharacters(in: .whitespaces) }
-        while q.hasSuffix(" please") { q = String(q.dropLast(7)).trimmingCharacters(in: .whitespaces) }
-        return ["resume","continue","resume task","keep going","go ahead","carry on"].contains(q)
+        ["resume","continue","resume task","keep going","go ahead","carry on"].contains(normalizedCommandPhrase(raw))
     }
 
     static func isStatusQuestion(_ raw: String) -> Bool {
@@ -403,6 +429,8 @@ enum VoiceTurn {
         guard !q.isEmpty else {return false}
 
         if isStopCommand(text) {return stable >= 0.24 && quiet >= 0.18}
+        // Keep explicit pause phrases responsive even in Relaxed/Long modes; exclude bare "wait" (and "please wait") so "wait 3 seconds..." isn't cut off.
+        if isPauseCommand(text) && normalizedCommandPhrase(text) != "wait" {return stable >= 0.34 && quiet >= 0.24}
         if q == "confirm" {return stable >= 0.35 && quiet >= 0.25}
         // In Quick mode, all atomic commands are immediate (0.55s).
         // In Relaxed mode, ONLY pure single-shot gestures (scroll/refresh/tabs/copy/paste) fire early (0.85s),

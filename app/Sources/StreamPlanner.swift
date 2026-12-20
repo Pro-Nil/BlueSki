@@ -542,4 +542,59 @@ enum StreamPlanner {
 
         return (extractor.extractNote(), stepIndex)
     }
+
+    /// Stream steps live from Claude Code (`stream-json` + `--include-partial-messages`), with clean fallback when only `result` is emitted.
+    @MainActor
+    static func streamClaude(
+        model: String,
+        system: String,
+        context: String,
+        actions: [String],
+        image: CGImage?,
+        onStep: @escaping @MainActor (Decision, Int) async throws -> Bool
+    ) async throws -> (note: String, emitted: Int) {
+        let (stream, cancelStream) = try HarnessRuntime.shared.startClaudeStream(
+            model: model,
+            system: system,
+            context: context,
+            actions: actions,
+            image: image
+        )
+        var extractor = StreamingStepExtractor(allowedActions: actions, maxSteps: 4)
+        var stepIndex = 0
+        var haltedEarly = false
+
+        do {
+            for try await delta in stream {
+                try Task.checkCancellation()
+                let ready = try extractor.feed(delta)
+                for step in ready {
+                    let keepGoing = try await onStep(step, stepIndex)
+                    stepIndex += 1
+                    if !keepGoing {
+                        haltedEarly = true
+                        break
+                    }
+                }
+                if haltedEarly {
+                    cancelStream()
+                    break
+                }
+            }
+        } catch {
+            cancelStream()
+            throw error
+        }
+
+        if !haltedEarly && stepIndex == 0 {
+            let fallbackSteps = try extractor.finishFallback(actions: actions)
+            for step in fallbackSteps {
+                let keepGoing = try await onStep(step, stepIndex)
+                stepIndex += 1
+                if !keepGoing { break }
+            }
+        }
+
+        return (extractor.extractNote(), stepIndex)
+    }
 }

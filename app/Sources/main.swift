@@ -37,7 +37,7 @@ struct Palette: View {
     let resize: (CGSize) -> Void
 
     private var orbState: OrbVisualState {
-        if s.channel != nil || !s.approval.isEmpty {return .attention}
+        if s.channel != nil || !s.approval.isEmpty || (s.hasPausedGoal && !s.busy) {return .attention}
         if camera.isOpen {return .acting}
         if s.handsFree && !s.busy {return .listening}
         if s.busy {return s.goal != nil ? .thinking : .acting}
@@ -48,6 +48,9 @@ struct Palette: View {
         if s.toastVisible && !s.busy && s.verificationState == .needsAttention {
             return String(s.status.prefix(44))
         }
+        if s.hasPausedGoal && !s.busy {
+            return "Paused · Say continue"
+        }
         if s.handsFree {
             if s.speaking {return "Speaking"}
             if !s.heard.isEmpty {return String(s.heard.prefix(38))}
@@ -55,8 +58,10 @@ struct Palette: View {
             return "Listening"
         }
         if s.busy {
-            if s.quietActions && s.goal != nil {return "Working"}
             if let note = s.goal?.note, !note.isEmpty {return String(note.prefix(38))}
+            if s.quietActions, let g = s.goal {
+                return g.actionsCompleted > 0 ? "Working · Step \(g.actionsCompleted)" : "Working"
+            }
             return String(s.status.prefix(38))
         }
         if s.toastVisible && !s.status.isEmpty && s.status != "Ready." && s.status != "Describe a task or ask about this window." {
@@ -98,7 +103,7 @@ struct Palette: View {
                         guard !didDrag else {return}
                         toggleExpanded()
                     } label: {
-                        BlueskiOrbView(size: s.expanded ? 46 : 54, state: orbState, trusted: s.trusted)
+                        BlueskiOrbView(size: s.expanded ? 46 : 54, state: orbState, trusted: s.trusted, micLevel: s.handsFree ? s.micLevel : 0, submitPulseID: s.submitPulseID)
                             .scaleEffect(hoveringOrb && !s.expanded ? 1.06 : 1.0)
                             .animation(.spring(response: 0.22, dampingFraction: 0.72), value: hoveringOrb)
                     }
@@ -224,6 +229,19 @@ struct Palette: View {
             // 3. Shrunk HUD pill (matches Skydive's sleek translucent `Listening [■]` pill below the orb)
                 if let label = pillLabel {
                     HStack(spacing: 8) {
+                        if s.handsFree && !s.busy {
+                            HStack(spacing: 2) {
+                                ForEach(0..<4, id: \.self) { idx in
+                                    let shape:[Double] = [0.55, 1.0, 0.82, 0.48]
+                                    let h = 4.0 + max(0.08, s.micLevel * shape[idx]) * 11.0
+                                    Capsule()
+                                        .fill(Color(red: 0.08, green: 0.48, blue: 0.94))
+                                        .frame(width: 2.5, height: h)
+                                }
+                            }
+                            .frame(height: 16)
+                            .animation(.easeOut(duration: 0.08), value: s.micLevel)
+                        }
                         Text(label)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(Color(red: 0.12, green: 0.14, blue: 0.18))
@@ -241,6 +259,27 @@ struct Palette: View {
                             }
                             .buttonStyle(.plain)
                             .help("Stop (Esc or ⌥ Space)")
+                        } else if s.hasPausedGoal && !s.busy {
+                            HStack(spacing: 4) {
+                                Button {s.resumePausedGoal()} label: {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 20, height: 20)
+                                        .background(Color(red: 0.08, green: 0.48, blue: 0.94), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Resume paused task")
+                                Button {s.clearPausedGoal(); s.status = "Paused task cancelled."} label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 20, height: 20)
+                                        .background(Color(red: 0.14, green: 0.16, blue: 0.22), in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Cancel paused task")
+                            }
                         } else if !s.trusted && hoveringOrb {
                             Button {s.requestPermission()} label: {
                                 Image(systemName: "arrow.up.right.circle.fill")
@@ -250,7 +289,7 @@ struct Palette: View {
                         }
                     }
                     .padding(.leading, 13)
-                    .padding(.trailing, showPillStop ? 6 : 13)
+                    .padding(.trailing, (showPillStop || (s.hasPausedGoal && !s.busy)) ? 6 : 13)
                     .frame(height: 30)
                     .background(
                         ZStack {
@@ -648,6 +687,8 @@ final class Panel: NSPanel {
     private var permPollTick = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        SoundTriggerMonitor.shared.attach(session: s)
+        SoundTriggerMonitor.shared.syncWithPreferences()
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = BlueskiBrandAssets.menuBarImage()
         item.button?.image?.accessibilityDescription = "Blueski"
@@ -906,6 +947,7 @@ final class Panel: NSPanel {
         Events.releaseAllModifiers()
         s.stop()
         WarmLocalSTTServer.shared.stop()
+        SoundTriggerMonitor.shared.stop()
         HarnessRuntime.shared.reset()
         GeminiLiveClient.shared.reset()
         s.socket.stop()

@@ -3,6 +3,209 @@ import Foundation
 import CoreGraphics
 import Darwin
 
+/// Read-only capabilities probed from each installed CLI's local `--help` output (zero network/auth).
+struct CLICapabilities: Equatable, Sendable {
+    var supportsACP: Bool = true
+    var supportsACPStdio: Bool = true
+    var supportsACPIncludeDefaultCustomizations: Bool = true
+    var supportsACPDisableTelemetry: Bool = true
+    var supportsStreamJSON: Bool = true
+    var supportsIncludePartialMessages: Bool = true
+    var supportsEffort: Bool = true
+    var supportsDisableSlashCommands: Bool = true
+    var supportsStrictMCPConfig: Bool = true
+    var supportsNoSessionPersistence: Bool = true
+    var supportsTools: Bool = true
+    var supportsAppServer: Bool = true
+    var supportsAppServerStdio: Bool = true
+    var supportsExec: Bool = true
+    var supportsExecIgnoreUserConfig: Bool = true
+    var supportsExecEphemeral: Bool = true
+    var supportsExecOutputSchema: Bool = true
+
+    static func parse(backend: Backend, helpText: String, subcommandHelpText: String = "") -> CLICapabilities {
+        var caps = CLICapabilities()
+        let h = helpText.lowercased()
+        let sub = subcommandHelpText.lowercased()
+        func hasToken(_ text: String, _ token: String) -> Bool {
+            text.contains(token.lowercased())
+        }
+        func hasSubcommand(_ text: String, _ name: String) -> Bool {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            return text.range(of: "(?m)^\\s+\(escaped)\\b", options: .regularExpression) != nil
+        }
+
+        switch backend {
+        case .antigravity:
+            caps.supportsACP = hasSubcommand(h, "acp")
+            caps.supportsACPStdio = caps.supportsACP && (sub.isEmpty || hasToken(sub, "--stdio"))
+            caps.supportsACPIncludeDefaultCustomizations = caps.supportsACP && (sub.isEmpty || hasToken(sub, "--include-default-customizations"))
+            caps.supportsACPDisableTelemetry = caps.supportsACP && (sub.isEmpty || hasToken(sub, "--disable-telemetry"))
+            caps.supportsStreamJSON = hasToken(h, "--input-format") && hasToken(h, "--output-format") && hasToken(h, "stream-json")
+            caps.supportsEffort = hasToken(h, "--effort")
+            caps.supportsDisableSlashCommands = hasToken(h, "--disable-slash-commands")
+        case .claudeCode:
+            caps.supportsStreamJSON = hasToken(h, "--input-format") && hasToken(h, "--output-format") && hasToken(h, "stream-json")
+            caps.supportsIncludePartialMessages = hasToken(h, "--include-partial-messages")
+            caps.supportsEffort = hasToken(h, "--effort")
+            caps.supportsDisableSlashCommands = hasToken(h, "--disable-slash-commands")
+            caps.supportsStrictMCPConfig = hasToken(h, "--strict-mcp-config")
+            caps.supportsNoSessionPersistence = hasToken(h, "--no-session-persistence")
+            caps.supportsTools = hasToken(h, "--tools")
+        case .codexCLI:
+            caps.supportsAppServer = hasSubcommand(h, "app-server")
+            caps.supportsAppServerStdio = caps.supportsAppServer && (sub.isEmpty || hasToken(sub, "--stdio"))
+            caps.supportsExec = hasSubcommand(h, "exec")
+            // `exec --help` may be passed in `subcommandHelpText` when probing exec specifically.
+            let execText = sub.isEmpty ? h : sub
+            caps.supportsExecIgnoreUserConfig = hasToken(execText, "--ignore-user-config")
+            caps.supportsExecEphemeral = hasToken(execText, "--ephemeral")
+            caps.supportsExecOutputSchema = hasToken(execText, "--output-schema")
+        default:
+            break
+        }
+        return caps
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cache: [String: (mtime: Date?, caps: CLICapabilities)] = [:]
+
+    static func invalidateCache() {
+        cacheLock.withLock { cache.removeAll() }
+    }
+
+    /// Run a local read-only `--help` command with concurrent pipe draining and hard timeout (zero network/auth).
+    static func probeText(executable: String, args: [String], timeout: TimeInterval = 2.5) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = args
+        proc.environment = HarnessRuntime.cleanSubprocessEnvironment(scrubAPIKeys: true)
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        let sem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in sem.signal() }
+        guard (try? proc.run()) != nil else { return "" }
+
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var out = Data()
+            var err = Data()
+        }
+        let box = Box()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let d = outPipe.fileHandleForReading.readDataToEndOfFile()
+            box.lock.withLock { box.out = d }
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let d = errPipe.fileHandleForReading.readDataToEndOfFile()
+            box.lock.withLock { box.err = d }
+            group.leave()
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            let pid = proc.processIdentifier
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
+                if proc.isRunning && pid > 0 { kill(pid, SIGKILL) }
+            }
+            return ""
+        }
+        _ = group.wait(timeout: .now() + 0.5)
+        let (outData, errData) = box.lock.withLock { (box.out, box.err) }
+        let outStr = String(data: outData, encoding: .utf8) ?? ""
+        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        return outStr.isEmpty ? errStr : (errStr.isEmpty ? outStr : outStr + "\n" + errStr)
+    }
+
+    static func resolve(executable: String, backend: Backend) -> CLICapabilities {
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: executable)[.modificationDate]) as? Date
+        let key = "\(backend.rawValue):\(executable)"
+        if let hit = cacheLock.withLock({ cache[key] }), hit.mtime == mtime {
+            return hit.caps
+        }
+        let topHelp = probeText(executable: executable, args: ["--help"])
+        guard !topHelp.isEmpty else {
+            // If `--help` failed to execute or timed out, return permissive defaults without caching failure.
+            return CLICapabilities()
+        }
+        var caps: CLICapabilities
+        switch backend {
+        case .antigravity:
+            let base = parse(backend: .antigravity, helpText: topHelp)
+            let acpHelp = base.supportsACP ? probeText(executable: executable, args: ["acp", "--help"]) : ""
+            caps = parse(backend: .antigravity, helpText: topHelp, subcommandHelpText: acpHelp)
+        case .claudeCode:
+            caps = parse(backend: .claudeCode, helpText: topHelp)
+        case .codexCLI:
+            let base = parse(backend: .codexCLI, helpText: topHelp)
+            let appSrvHelp = base.supportsAppServer ? probeText(executable: executable, args: ["app-server", "--help"]) : ""
+            let execHelp = base.supportsExec ? probeText(executable: executable, args: ["exec", "--help"]) : ""
+            caps = parse(backend: .codexCLI, helpText: topHelp, subcommandHelpText: appSrvHelp)
+            if base.supportsExec {
+                let execCaps = parse(backend: .codexCLI, helpText: topHelp, subcommandHelpText: execHelp)
+                caps.supportsExecIgnoreUserConfig = execCaps.supportsExecIgnoreUserConfig
+                caps.supportsExecEphemeral = execCaps.supportsExecEphemeral
+                caps.supportsExecOutputSchema = execCaps.supportsExecOutputSchema
+            }
+        default:
+            caps = CLICapabilities()
+        }
+        cacheLock.withLock { cache[key] = (mtime, caps) }
+        return caps
+    }
+}
+
+/// Bounded, secret-redacted stderr tail buffer shared across persistent CLI workers.
+final class StderrTail: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private let maxLines: Int
+
+    init(maxLines: Int = 8) {
+        self.maxLines = max(1, maxLines)
+    }
+
+    func clear() {
+        lock.withLock { lines.removeAll() }
+    }
+
+    func append(_ chunk: Data) {
+        guard let text = String(data: chunk, encoding: .utf8), !text.isEmpty else { return }
+        let items = text.components(separatedBy: .newlines)
+            .map { SecretRedactor.redact($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .filter { !$0.isEmpty }
+            .map { String($0.prefix(180)) }
+        guard !items.isEmpty else { return }
+        lock.withLock {
+            lines.append(contentsOf: items)
+            if lines.count > maxLines {
+                lines.removeFirst(lines.count - maxLines)
+            }
+        }
+    }
+
+    func lastDiagnostic() -> String {
+        guard let last = lock.withLock({ lines.last }), !last.isEmpty else { return "" }
+        return " (\(last))"
+    }
+
+    func drainAsync(handle: FileHandle) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                self?.append(chunk)
+            }
+        }
+    }
+}
+
 enum CLILocator {
     private static let cacheLock = NSLock()
     private static var cachedShellDirs:[String]?
@@ -232,7 +435,7 @@ enum CLILocator {
         let home = NSHomeDirectory()
         switch backend {
         case .antigravity:
-            guard binary(for:.antigravity) != nil else {
+            guard let bin = binary(for:.antigravity) else {
                 if let appURL = installedAppURL(for:.antigravity) {
                     let appName = appURL.lastPathComponent
                     let cli = cliName(for:.antigravity) ?? "agy"
@@ -240,12 +443,20 @@ enum CLILocator {
                 }
                 return "Antigravity CLI (agy) not found."
             }
-            return "Persistent Antigravity ACP server (warm session, inline Set-of-Mark vision, streaming actions — zero API key)."
+            let caps = CLICapabilities.resolve(executable:bin, backend:.antigravity)
+            if caps.supportsACP && caps.supportsACPStdio {
+                return "Persistent Antigravity ACP server (warm session, inline Set-of-Mark vision, streaming actions — zero API key)."
+            }
+            return "Antigravity CLI stream-json fallback (file-based vision — upgrade agy for persistent ACP streaming)."
         case .claudeCode:
-            guard binary(for:.claudeCode) != nil else {return "Claude Code CLI (claude) not found."}
-            return "Uses your Claude Code subscription (warm stream-json + inline screenshots). Run 'claude auth login' in Terminal if not yet signed in."
+            guard let bin = binary(for:.claudeCode) else {return "Claude Code CLI (claude) not found."}
+            let caps = CLICapabilities.resolve(executable:bin, backend:.claudeCode)
+            if caps.supportsIncludePartialMessages {
+                return "Uses your Claude Code subscription (warm partial stream-json + inline screenshots). Run 'claude auth login' in Terminal if not yet signed in."
+            }
+            return "Uses your Claude Code subscription (stream-json result mode + inline screenshots). Run 'claude auth login' in Terminal if not yet signed in."
         case .codexCLI:
-            guard binary(for:.codexCLI) != nil else {
+            guard let bin = binary(for:.codexCLI) else {
                 if let appURL = installedAppURL(for:.codexCLI) {
                     let appName = appURL.lastPathComponent
                     let cli = cliName(for:.codexCLI) ?? "codex"
@@ -254,9 +465,12 @@ enum CLILocator {
                 return "Codex CLI not found."
             }
             let hasAuth = fm.fileExists(atPath:home+"/.codex/auth.json")
-            return hasAuth
-                ? "Persistent codex app-server (warm thread, Set-of-Mark vision, live tool calls, optional 2x Fast tier — zero API key)."
-                : "Codex CLI found. Sign in to ChatGPT / Codex first."
+            let caps = CLICapabilities.resolve(executable:bin, backend:.codexCLI)
+            guard hasAuth else { return "Codex CLI found. Sign in to ChatGPT / Codex first." }
+            if caps.supportsAppServer && caps.supportsAppServerStdio {
+                return "Persistent codex app-server (warm thread, Set-of-Mark vision, live tool calls, optional fast tier — zero API key)."
+            }
+            return "Codex CLI exec fallback (one-shot schema + image mode — upgrade codex for persistent app-server)."
         default:
             return ""
         }
@@ -417,7 +631,10 @@ final class HarnessRuntime: @unchecked Sendable {
     static let shared = HarnessRuntime()
 
     private let lock = NSLock()
+    private let binaryResolver: (Backend) -> String?
     private let acpRPCSemaphore = DispatchSemaphore(value:1)
+    private let agyStreamSemaphore = DispatchSemaphore(value:1)
+    private let claudeRPCSemaphore = DispatchSemaphore(value:1)
     private let acpWriteLock = NSLock()
     private var agyProc:Process?
     private var agyIn:FileHandle?
@@ -425,6 +642,8 @@ final class HarnessRuntime: @unchecked Sendable {
     private var agyBuffer = Data()
     private var agyModel = ""
     private var agyTurnCount = 0
+    private var agyStreamCancelled = false
+    private let agyStderr = StderrTail()
     private var agyACPProc:Process?
     private var agyACPIn:FileHandle?
     private var agyACPOut:FileHandle?
@@ -436,17 +655,25 @@ final class HarnessRuntime: @unchecked Sendable {
     private var agyACPActiveSessionID:String?
     private var agyACPCancelledAt:Date?
     private var agyACPFailedUnavailable = false
+    private var agyACPSupportsImage = true
     private var agyACPPrewarming = false
+    private let agyACPStderr = StderrTail()
     private var claudeProc:Process?
     private var claudeIn:FileHandle?
     private var claudeOut:FileHandle?
     private var claudeBuffer = Data()
     private var claudeModel = ""
+    private var claudeTurnCount = 0
+    private var claudeCancelRequested = false
+    private var claudeActiveProc:Process?
+    private let claudeStderr = StderrTail()
+    private static let maxClaudeTurns = 4
     private var activeProcess:Process?
 
     private let visionDir:URL
 
-    init() {
+    init(binaryResolver: ((Backend) -> String?)? = nil) {
+        self.binaryResolver = binaryResolver ?? { CLILocator.binary(for: $0) }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("blueski-vision-\(getuid())", isDirectory:true)
         try? FileManager.default.createDirectory(at:dir, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
         _ = chmod(dir.path, 0o700)
@@ -467,13 +694,16 @@ final class HarnessRuntime: @unchecked Sendable {
         let procs = [agyProc, agyACPProc, claudeProc, activeProcess].compactMap{$0}
         let activeSID = agyACPActiveSessionID
         let acpIn = agyACPIn
-        agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0
+        agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0; agyStreamCancelled = false
         agyACPProc = nil; agyACPIn = nil; agyACPOut = nil; agyACPBuffer = Data()
         agyACPModel = ""; agyACPSessionID = ""; agyACPTurnCount = 0; agyACPNextReqID = 1
         agyACPActiveSessionID = nil; agyACPCancelledAt = nil; agyACPPrewarming = false
+        agyACPFailedUnavailable = false; agyACPSupportsImage = true
         claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""
+        claudeTurnCount = 0; claudeCancelRequested = false; claudeActiveProc = nil
         activeProcess = nil
         lock.unlock()
+        agyStderr.clear(); agyACPStderr.clear(); claudeStderr.clear()
         if let acpIn, let activeSID, !activeSID.isEmpty {
             sendACPCancel(sessionID:activeSID, via:acpIn)
         }
@@ -487,11 +717,12 @@ final class HarnessRuntime: @unchecked Sendable {
             return
         }
         guard backend == .antigravity || backend == .claudeCode,
-              let bin = CLILocator.binary(for:backend) else {return}
+              let bin = binaryResolver(backend) else {return}
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:backend) : model
+        let caps = CLICapabilities.resolve(executable:bin, backend:backend)
         DispatchQueue.global(qos:.utility).async {
             if backend == .antigravity {
-                let useACP:Bool = self.lock.withLock { !self.agyACPFailedUnavailable }
+                let useACP:Bool = caps.supportsACP && caps.supportsACPStdio && self.lock.withLock { !self.agyACPFailedUnavailable }
                 if useACP {
                     let alreadyPrewarming:Bool = self.lock.withLock {
                         if self.agyACPPrewarming {return true}
@@ -507,12 +738,12 @@ final class HarnessRuntime: @unchecked Sendable {
                         self.lock.withLock { self.agyACPPrewarming = false }
                         self.acpRPCSemaphore.signal()
                     }
-                    _ = try? self.ensureACPSession(bin:bin, model:chosen, isolateNewSession:false)
+                    _ = try? self.ensureACPSession(bin:bin, model:chosen, capabilities:caps, isolateNewSession:false)
                 } else {
-                    _ = try? self.ensureAgy(bin:bin, model:chosen)
+                    _ = try? self.ensureAgy(bin:bin, model:chosen, capabilities:caps)
                 }
             } else if backend == .claudeCode {
-                _ = try? self.ensureClaude(bin:bin, model:chosen)
+                _ = try? self.ensureClaude(bin:bin, model:chosen, capabilities:caps)
             }
         }
     }
@@ -533,9 +764,19 @@ final class HarnessRuntime: @unchecked Sendable {
         if let p, p !== acpProc, p.isRunning {p.terminate()}
     }
 
-    /// Build `agy acp` stdio launch arguments with default customizations and telemetry disabled for low startup latency.
-    static func agyACPArguments() -> [String] {
-        ["acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
+    /// Build `agy acp` stdio launch arguments, omitting flags not advertised by the local binary.
+    static func agyACPArguments(capabilities: CLICapabilities? = nil) -> [String] {
+        var args = ["acp"]
+        if capabilities?.supportsACPStdio ?? true {
+            args.append("--stdio")
+        }
+        if capabilities?.supportsACPIncludeDefaultCustomizations ?? true {
+            args.append("--include-default-customizations=false")
+        }
+        if capabilities?.supportsACPDisableTelemetry ?? true {
+            args.append("--disable-telemetry")
+        }
+        return args
     }
 
     /// Infer ACP `thought_level` from a model slug, defaulting to `"low"` for interactive UI latency.
@@ -561,46 +802,148 @@ final class HarnessRuntime: @unchecked Sendable {
         return ["sessionId":sessionID, "prompt":blocks]
     }
 
+    struct ACPStreamEvent {
+        let delta: String?
+        let finished: Bool
+        let cancelled: Bool
+        let error: String?
+        let serverRequestID: Any?
+        let serverMethod: String?
+    }
+
     /// Parse one NDJSON message emitted by `agy acp` while awaiting `requestID`.
-    static func parseACPStreamEvent(_ obj:[String:Any], requestID:Int, expectedSessionID:String) -> (delta:String?, finished:Bool, error:String?) {
-        if obj["method"] as? String == "session/update",
-           let params = obj["params"] as? [String:Any],
-           let sid = params["sessionId"] as? String, sid == expectedSessionID,
-           let upd = params["update"] as? [String:Any],
-           upd["sessionUpdate"] as? String == "agent_message_chunk",
-           let content = upd["content"] as? [String:Any],
-           let text = content["text"] as? String, !text.isEmpty {
-            return (text, false, nil)
+    static func parseACPStreamEvent(_ obj:[String:Any], requestID:Int, expectedSessionID:String) -> ACPStreamEvent {
+        if let method = obj["method"] as? String {
+            if method == "session/update",
+               let params = obj["params"] as? [String:Any],
+               let sid = params["sessionId"] as? String, sid == expectedSessionID,
+               let upd = params["update"] as? [String:Any],
+               upd["sessionUpdate"] as? String == "agent_message_chunk",
+               let content = upd["content"] as? [String:Any],
+               let text = content["text"] as? String, !text.isEmpty {
+                return ACPStreamEvent(delta:text, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
+            }
+            if let reqID = obj["id"] {
+                return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:reqID, serverMethod:method)
+            }
+            return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
         }
         if let respID = obj["id"] as? Int, respID == requestID {
             if let err = obj["error"] as? [String:Any] {
                 let base = err["message"] as? String ?? "Antigravity ACP error."
                 let detail = (err["data"] as? [String:Any])?["details"] as? String
                 let combined = (detail?.isEmpty == false) ? "\(base) \(detail!)" : base
-                return (nil, true, CLILocator.friendlyCLIError(combined))
+                return ACPStreamEvent(delta:nil, finished:true, cancelled:false, error:CLILocator.friendlyCLIError(combined), serverRequestID:nil, serverMethod:nil)
             }
-            return (nil, true, nil)
+            let stopReason = (obj["result"] as? [String:Any])?["stopReason"] as? String
+            if stopReason == "cancelled" {
+                return ACPStreamEvent(delta:nil, finished:true, cancelled:true, error:nil, serverRequestID:nil, serverMethod:nil)
+            }
+            return ACPStreamEvent(delta:nil, finished:true, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
         }
-        return (nil, false, nil)
+        return ACPStreamEvent(delta:nil, finished:false, cancelled:false, error:nil, serverRequestID:nil, serverMethod:nil)
     }
 
     /// Build `agy` launch arguments cleanly, omitting `--effort=low` when the model slug already carries an effort tier
-    /// (`-low`, `-medium`, `-high`, `-xhigh`), preventing `agy` from rejecting non-low models.
-    static func agyArguments(model:String, visionDir:String) -> [String] {
+    /// (`-none`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`), and honoring probed binary capabilities.
+    static func agyArguments(model:String, visionDir:String, capabilities:CLICapabilities? = nil) -> [String] {
         let lower = model.lowercased()
-        let hasBuiltInEffort = lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-high") || lower.hasSuffix("-xhigh")
+        let hasBuiltInEffort = lower.hasSuffix("-none") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-high") || lower.hasSuffix("-xhigh") || lower.hasSuffix("-max")
         var args = ["--model=" + model]
-        if !hasBuiltInEffort {
+        if !hasBuiltInEffort && (capabilities?.supportsEffort ?? true) {
             args.append("--effort=low")
         }
         args += [
             "--mode=auto",
             "--add-dir=" + visionDir,
             "--input-format=stream-json",
-            "--output-format=stream-json",
-            "--disable-slash-commands"
+            "--output-format=stream-json"
         ]
+        if capabilities?.supportsDisableSlashCommands ?? true {
+            args.append("--disable-slash-commands")
+        }
         return args
+    }
+
+    /// Build `claude` launch arguments using verified public CLI flags (`--include-partial-messages` for real-time deltas).
+    /// Never uses `--bare` because that disables OAuth/keychain subscription authentication.
+    static func claudeArguments(model:String, capabilities:CLICapabilities? = nil) -> [String] {
+        var args = [
+            "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose"
+        ]
+        if capabilities?.supportsIncludePartialMessages ?? true {
+            args.append("--include-partial-messages")
+        }
+        if capabilities?.supportsTools ?? true {
+            args += ["--tools", ""]
+        }
+        if capabilities?.supportsStrictMCPConfig ?? true {
+            args.append("--strict-mcp-config")
+        }
+        if capabilities?.supportsNoSessionPersistence ?? true {
+            args.append("--no-session-persistence")
+        }
+        if capabilities?.supportsDisableSlashCommands ?? true {
+            args.append("--disable-slash-commands")
+        }
+        if capabilities?.supportsEffort ?? true {
+            args += ["--effort", "low"]
+        }
+        args += ["--model", model]
+        return args
+    }
+
+    struct ClaudeStreamEvent: Equatable {
+        let delta: String?
+        let fallbackAssistantText: String?
+        let resultText: String?
+        let finished: Bool
+        let error: String?
+    }
+
+    /// Parse one NDJSON line emitted by `claude -p --output-format stream-json --verbose [--include-partial-messages]`.
+    static func parseClaudeStreamEvent(_ obj:[String:Any], sawPartialDelta:Bool) -> ClaudeStreamEvent {
+        let type = obj["type"] as? String ?? ""
+        if type == "stream_event",
+           let event = obj["event"] as? [String:Any],
+           event["type"] as? String == "content_block_delta",
+           let delta = event["delta"] as? [String:Any],
+           delta["type"] as? String == "text_delta",
+           let text = delta["text"] as? String, !text.isEmpty {
+            return ClaudeStreamEvent(delta:text, fallbackAssistantText:nil, resultText:nil, finished:false, error:nil)
+        }
+        if type == "assistant", !sawPartialDelta,
+           let msg = obj["message"] as? [String:Any],
+           let blocks = msg["content"] as? [[String:Any]] {
+            let joined = blocks.compactMap { b -> String? in
+                guard b["type"] as? String == "text" else { return nil }
+                return b["text"] as? String
+            }.joined()
+            if !joined.isEmpty {
+                return ClaudeStreamEvent(delta:nil, fallbackAssistantText:joined, resultText:nil, finished:false, error:nil)
+            }
+        }
+        if type == "result" {
+            let subtype = (obj["subtype"] as? String ?? "").lowercased()
+            let isErr = (obj["is_error"] as? Bool == true) || subtype.hasPrefix("error")
+            if isErr {
+                let rawErr: String
+                if let resStr = obj["result"] as? String, !resStr.isEmpty {
+                    rawErr = resStr
+                } else if let errors = obj["errors"] as? [String], let first = errors.first, !first.isEmpty {
+                    rawErr = first
+                } else {
+                    rawErr = "Claude Code failed. Run 'claude auth login' in Terminal."
+                }
+                return ClaudeStreamEvent(delta:nil, fallbackAssistantText:nil, resultText:nil, finished:true, error:CLILocator.friendlyCLIError(rawErr))
+            }
+            let text = obj["result"] as? String ?? ""
+            return ClaudeStreamEvent(delta:nil, fallbackAssistantText:nil, resultText:text, finished:true, error:nil)
+        }
+        return ClaudeStreamEvent(delta:nil, fallbackAssistantText:nil, resultText:nil, finished:false, error:nil)
     }
 
     /// Antigravity CLI (`agy`) cannot accept inline image blocks in `stream-json`; forcing `read_file` adds +10-12s per round.
@@ -683,16 +1026,18 @@ final class HarnessRuntime: @unchecked Sendable {
     }
 
     private func askAntigravity(model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true) async throws -> String {
-        guard let bin = CLILocator.binary(for:.antigravity) else {
+        guard let bin = binaryResolver(.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
         }
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
-        let tryACP:Bool = lock.withLock { !agyACPFailedUnavailable }
+        let caps = CLICapabilities.resolve(executable:bin, backend:.antigravity)
+        let tryACP:Bool = caps.supportsACP && caps.supportsACPStdio && lock.withLock { !agyACPFailedUnavailable }
         if tryACP {
             do {
                 return try await askAntigravityACP(
                     bin:bin,
                     model:chosen,
+                    capabilities:caps,
                     system:system,
                     context:context,
                     actions:actions,
@@ -700,27 +1045,30 @@ final class HarnessRuntime: @unchecked Sendable {
                     isolateNewSession:false,
                     onDelta:nil
                 )
-            } catch let err as ACPUnavailableError {
-                _ = err
+            } catch is ACPImageUnsupportedError {
+                // Fall back to stream-json for image prompts without disabling ACP for text-only turns.
+            } catch is ACPUnavailableError {
                 lock.withLock { agyACPFailedUnavailable = true }
             }
         }
-        return try await askAntigravityStreamJSON(bin:bin, model:chosen, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead)
+        return try await askAntigravityStreamJSON(bin:bin, model:chosen, capabilities:caps, system:system, context:context, actions:actions, image:image, requireImageRead:requireImageRead)
     }
 
     /// Run isolated single-turn visual verification for Antigravity on a fresh ephemeral ACP `sessionId`
     /// reusing the already-warm `agy acp` process (zero process spawn, zero temp-image `read_file`).
     func verifyAntigravity(model:String, system:String, prompt:String, image:CGImage?) async throws -> String {
-        guard let bin = CLILocator.binary(for:.antigravity) else {
+        guard let bin = binaryResolver(.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
         }
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
-        let tryACP:Bool = lock.withLock { !agyACPFailedUnavailable }
+        let caps = CLICapabilities.resolve(executable:bin, backend:.antigravity)
+        let tryACP:Bool = caps.supportsACP && caps.supportsACPStdio && lock.withLock { !agyACPFailedUnavailable }
         if tryACP {
             do {
                 return try await askAntigravityACP(
                     bin:bin,
                     model:chosen,
+                    capabilities:caps,
                     system:system,
                     context:prompt,
                     actions:["yes","no"],
@@ -728,16 +1076,18 @@ final class HarnessRuntime: @unchecked Sendable {
                     isolateNewSession:true,
                     onDelta:nil
                 )
-            } catch let err as ACPUnavailableError {
-                _ = err
+            } catch is ACPImageUnsupportedError {
+                // Fall back cleanly to stream-json for this image prompt.
+            } catch is ACPUnavailableError {
                 lock.withLock { agyACPFailedUnavailable = true }
             }
         }
-        let worker = HarnessRuntime()
+        let worker = HarnessRuntime(binaryResolver:binaryResolver)
         defer {worker.closeWorkers()}
         return try await worker.askAntigravityStreamJSON(
             bin:bin,
             model:chosen,
+            capabilities:caps,
             system:system,
             context:prompt,
             actions:["yes","no"],
@@ -755,10 +1105,11 @@ final class HarnessRuntime: @unchecked Sendable {
         image:CGImage?,
         lineDSL:Bool = false
     ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
-        guard let bin = CLILocator.binary(for:.antigravity) else {
+        guard let bin = binaryResolver(.antigravity) else {
             throw ModelFailure(description:"Antigravity CLI (agy) not found.")
         }
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
+        let caps = CLICapabilities.resolve(executable:bin, backend:.antigravity)
 
         final class StreamBox: @unchecked Sendable {
             let continuation:AsyncThrowingStream<String, Error>.Continuation
@@ -775,12 +1126,13 @@ final class HarnessRuntime: @unchecked Sendable {
         let box = StreamBox(continuation:streamCont)
 
         let workerTask = Task.detached(priority:.userInitiated) { [self] in
-            let tryACP:Bool = self.lock.withLock { !self.agyACPFailedUnavailable }
+            let tryACP:Bool = caps.supportsACP && caps.supportsACPStdio && self.lock.withLock { !self.agyACPFailedUnavailable }
             if tryACP {
                 do {
                     _ = try await self.askAntigravityACP(
                         bin:bin,
                         model:chosen,
+                        capabilities:caps,
                         system:system,
                         context:context,
                         actions:actions,
@@ -797,6 +1149,12 @@ final class HarnessRuntime: @unchecked Sendable {
                     )
                     box.continuation.finish()
                     return
+                } catch is ACPImageUnsupportedError {
+                    let shouldFallback = box.lock.withLock { !box.cancelledEarly && !box.emittedAny }
+                    if !shouldFallback {
+                        box.continuation.finish()
+                        return
+                    }
                 } catch is ACPUnavailableError {
                     let shouldFallback = box.lock.withLock { !box.cancelledEarly && !box.emittedAny }
                     self.lock.withLock { self.agyACPFailedUnavailable = true }
@@ -819,6 +1177,7 @@ final class HarnessRuntime: @unchecked Sendable {
                 let reply = try await self.askAntigravityStreamJSON(
                     bin:bin,
                     model:chosen,
+                    capabilities:caps,
                     system:system,
                     context:context,
                     actions:actions,
@@ -853,17 +1212,37 @@ final class HarnessRuntime: @unchecked Sendable {
     }
 
     private struct ACPUnavailableError: Error {}
+    private struct ACPImageUnsupportedError: Error {}
 
-    private func sendACPCancel(sessionID:String, via inHandle:FileHandle) {
-        let payload:[String:Any] = [
-            "jsonrpc":"2.0",
-            "method":"session/cancel",
-            "params":["sessionId":sessionID]
-        ]
-        guard var line = try? JSONSerialization.data(withJSONObject:payload) else {return}
+    private func sendACPJSON(_ obj:[String:Any], via inHandle:FileHandle) {
+        guard var line = try? JSONSerialization.data(withJSONObject:obj) else {return}
         line.append(10)
         acpWriteLock.withLock {
             try? inHandle.write(contentsOf:line)
+        }
+    }
+
+    private func sendACPCancel(sessionID:String, via inHandle:FileHandle) {
+        sendACPJSON([
+            "jsonrpc":"2.0",
+            "method":"session/cancel",
+            "params":["sessionId":sessionID]
+        ], via:inHandle)
+    }
+
+    private func respondUnsupportedACPRequest(id:Any, method:String, via inHandle:FileHandle) {
+        if method == "session/request_permission" {
+            sendACPJSON([
+                "jsonrpc":"2.0",
+                "id":id,
+                "result":["outcome":["outcome":"cancelled"]]
+            ], via:inHandle)
+        } else {
+            sendACPJSON([
+                "jsonrpc":"2.0",
+                "id":id,
+                "error":["code":-32601, "message":"Method not found"]
+            ], via:inHandle)
         }
     }
 
@@ -930,11 +1309,18 @@ final class HarnessRuntime: @unchecked Sendable {
                 continue
             }
             let parsed = Self.parseACPStreamEvent(obj, requestID:reqID, expectedSessionID:expectedSessionID)
+            if let srvID = parsed.serverRequestID, let srvMethod = parsed.serverMethod {
+                respondUnsupportedACPRequest(id:srvID, method:srvMethod, via:inHandle)
+                continue
+            }
             if let d = parsed.delta {
                 chunks.append(d)
                 onDelta?(d)
             }
             if parsed.finished {
+                if parsed.cancelled {
+                    throw CancellationError()
+                }
                 if let err = parsed.error {
                     throw ModelFailure(description:err)
                 }
@@ -957,12 +1343,12 @@ final class HarnessRuntime: @unchecked Sendable {
     }
 
     /// Ensure an initialized `agy acp` stdio process and a configured session exist (caller MUST hold `acpRPCSemaphore`).
-    private func ensureACPSession(bin:String, model:String, isolateNewSession:Bool) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data) {
-        let existing:(Process, FileHandle, FileHandle, String, Int, Data)? = lock.withLock {
+    private func ensureACPSession(bin:String, model:String, capabilities:CLICapabilities?, isolateNewSession:Bool) throws -> (proc:Process, inHandle:FileHandle, outHandle:FileHandle, sessionID:String, turnNum:Int, buffer:Data, supportsImage:Bool) {
+        let existing:(Process, FileHandle, FileHandle, String, Int, Data, Bool)? = lock.withLock {
             guard let p = agyACPProc, p.isRunning, let inH = agyACPIn, let outH = agyACPOut else {return nil}
             let buf = agyACPBuffer
             agyACPBuffer = Data()
-            return (p, inH, outH, agyACPSessionID, agyACPTurnCount, buf)
+            return (p, inH, outH, agyACPSessionID, agyACPTurnCount, buf, agyACPSupportsImage)
         }
 
         let proc:Process
@@ -971,25 +1357,28 @@ final class HarnessRuntime: @unchecked Sendable {
         var localBuf:Data
         var currentSID:String
         var currentTurn:Int
+        var supportsImage:Bool
 
         if let existing {
-            (proc, inH, outH, currentSID, currentTurn, localBuf) = existing
+            (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage) = existing
         } else {
             let p = Process()
             p.executableURL = URL(fileURLWithPath:bin)
             p.currentDirectoryURL = visionDir
             p.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
-            p.arguments = Self.agyACPArguments()
-            let inPipe = Pipe(), outPipe = Pipe()
+            p.arguments = Self.agyACPArguments(capabilities:capabilities)
+            let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
             _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
             p.standardInput = inPipe
             p.standardOutput = outPipe
-            p.standardError = FileHandle.nullDevice
+            p.standardError = errPipe
+            agyACPStderr.clear()
             do {
                 try p.run()
             } catch {
                 throw ACPUnavailableError()
             }
+            agyACPStderr.drainAsync(handle:errPipe.fileHandleForReading)
             let wH = inPipe.fileHandleForWriting
             let rH = outPipe.fileHandleForReading
             var initBuf = Data()
@@ -1002,6 +1391,7 @@ final class HarnessRuntime: @unchecked Sendable {
                 agyACPSessionID = ""
                 agyACPTurnCount = 0
                 agyACPNextReqID = 1
+                agyACPSupportsImage = true
             }
             do {
                 let initRes = try sendACPRequest(
@@ -1016,11 +1406,8 @@ final class HarnessRuntime: @unchecked Sendable {
                     buffer:&initBuf,
                     timeout:15
                 ).result
-                let supportsImage = ((initRes["agentCapabilities"] as? [String:Any])?["promptCapabilities"] as? [String:Any])?["image"] as? Bool ?? false
-                guard supportsImage else {
-                    closeACP(ifMatches:p)
-                    throw ACPUnavailableError()
-                }
+                supportsImage = ((initRes["agentCapabilities"] as? [String:Any])?["promptCapabilities"] as? [String:Any])?["image"] as? Bool ?? false
+                lock.withLock { agyACPSupportsImage = supportsImage }
             } catch let err as ACPUnavailableError {
                 closeACP(ifMatches:p)
                 throw err
@@ -1071,7 +1458,7 @@ final class HarnessRuntime: @unchecked Sendable {
                     timeout:15
                 )
                 if isolateNewSession {
-                    return (proc, inH, outH, sid, 0, localBuf)
+                    return (proc, inH, outH, sid, 0, localBuf, supportsImage)
                 }
                 lock.withLock {
                     agyACPModel = model
@@ -1087,12 +1474,13 @@ final class HarnessRuntime: @unchecked Sendable {
             }
         }
 
-        return (proc, inH, outH, currentSID, currentTurn, localBuf)
+        return (proc, inH, outH, currentSID, currentTurn, localBuf, supportsImage)
     }
 
     private func askAntigravityACP(
         bin:String,
         model:String,
+        capabilities:CLICapabilities?,
         system:String,
         context:String,
         actions:[String],
@@ -1102,7 +1490,8 @@ final class HarnessRuntime: @unchecked Sendable {
         onSessionReady:(@Sendable (String) -> Void)? = nil,
         onDelta:(@Sendable (String) -> Void)?
     ) async throws -> String {
-        let jpegData:Data? = image.flatMap { WindowReader.jpegData($0, quality:0.84) }
+        let jpegQuality:CGFloat = lineDSL ? 0.62 : 0.70
+        let jpegData:Data? = image.flatMap { WindowReader.jpegData($0, quality:jpegQuality) }
         if image != nil && jpegData == nil {
             throw ModelFailure(description:"Could not encode window image for Antigravity.")
         }
@@ -1141,10 +1530,14 @@ final class HarnessRuntime: @unchecked Sendable {
                     }
 
                     do {
-                        let setup = try self.ensureACPSession(bin:bin, model:model, isolateNewSession:isolateNewSession)
+                        let setup = try self.ensureACPSession(bin:bin, model:model, capabilities:capabilities, isolateNewSession:isolateNewSession)
                         startedProc = setup.proc
                         localBuf = setup.buffer
                         didUpdateBuf = true
+                        if jpegData != nil && !setup.supportsImage {
+                            // Respect ACP promptCapabilities: never send disallowed image blocks.
+                            throw ACPImageUnsupportedError()
+                        }
                         let sid = setup.sessionID
                         let turnNum = setup.turnNum
                         cancelBox.set(sid)
@@ -1168,12 +1561,16 @@ final class HarnessRuntime: @unchecked Sendable {
                             visionPrompt = "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
                         }
 
-                        let formatPrompt:String
                         let fullPrompt:String
                         if lineDSL {
-                            fullPrompt = system + visionPrompt + "\n" + context
+                            if turnNum == 0 {
+                                fullPrompt = system + visionPrompt + "\n" + context
+                            } else {
+                                let deltaVision = jpegData != nil ? "Updated live frame attached. Reply immediately with short command lines." : "No new image. Reply immediately with short command lines."
+                                fullPrompt = deltaVision + "\n" + context
+                            }
                         } else {
-                            formatPrompt = turnNum == 0
+                            let formatPrompt = turnNum == 0
                                 ? "Mac agent. No tools or file reads. \(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
                                 : "\(self.batchInstruction(actions:actions))\(visionPrompt)\n\(context)"
                             fullPrompt = system + "\nDo not perform desktop actions yourself. After each directional key, inspect the next frame before choosing a move. If an attached image is unreadable, report that limitation.\n" + formatPrompt
@@ -1199,7 +1596,7 @@ final class HarnessRuntime: @unchecked Sendable {
                         if !isolateNewSession {
                             let shouldRotate:Bool = self.lock.withLock {
                                 guard self.agyACPProc === setup.proc else {return false}
-                                return self.agyACPTurnCount >= 8
+                                return self.agyACPTurnCount >= 4
                             }
                             if shouldRotate {
                                 self.lock.withLock {
@@ -1210,17 +1607,35 @@ final class HarnessRuntime: @unchecked Sendable {
                         }
 
                         cont.resume(returning:reply)
+                    } catch is ACPImageUnsupportedError {
+                        cont.resume(throwing:ACPImageUnsupportedError())
                     } catch let err as ACPUnavailableError {
                         self.closeACP(ifMatches:startedProc)
                         didUpdateBuf = false
                         cont.resume(throwing:err)
+                    } catch is CancellationError {
+                        // If the server acknowledged stopReason="cancelled" cleanly, keep the warm ACP process alive.
+                        let timedOutCancel = self.lock.withLock {
+                            guard let at = self.agyACPCancelledAt else { return false }
+                            return Date().timeIntervalSince(at) >= 1.4
+                        }
+                        if timedOutCancel, let p = startedProc {
+                            self.closeACP(ifMatches:p)
+                            didUpdateBuf = false
+                        }
+                        cont.resume(throwing:CancellationError())
                     } catch {
                         // On mid-turn timeout or stream desync, reset session state cleanly so next turn starts fresh.
                         if let p = startedProc {
                             self.closeACP(ifMatches:p)
                             didUpdateBuf = false
                         }
-                        cont.resume(throwing:error)
+                        let diag = self.agyACPStderr.lastDiagnostic()
+                        if let mf = error as? ModelFailure, !diag.isEmpty, mf.description == "CLI session closed unexpectedly." {
+                            cont.resume(throwing:ModelFailure(description:"CLI session closed unexpectedly\(diag)."))
+                        } else {
+                            cont.resume(throwing:error)
+                        }
                     }
                 }
             }
@@ -1233,7 +1648,18 @@ final class HarnessRuntime: @unchecked Sendable {
         }
     }
 
-    private func askAntigravityStreamJSON(bin:String, model:String, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, lineDSL:Bool = false) async throws -> String {
+    private func cancelAgyStream(ifMatches target:Process?) {
+        let old:Process? = lock.withLock {
+            agyStreamCancelled = true
+            guard let p = agyProc, target == nil || p === target else {return nil}
+            agyProc = nil; agyIn = nil; agyOut = nil; agyBuffer = Data(); agyModel = ""; agyTurnCount = 0
+            if activeProcess === p {activeProcess = nil}
+            return p
+        }
+        if let old, old.isRunning {old.terminate()}
+    }
+
+    private func askAntigravityStreamJSON(bin:String, model:String, capabilities:CLICapabilities?, system:String, context:String, actions:[String], image:CGImage?, requireImageRead:Bool = true, lineDSL:Bool = false) async throws -> String {
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.antigravity) : model
         let imgFile = writeTempJPEG(image)
         if image != nil && imgFile == nil {throw ModelFailure(description:"Could not prepare the window image for Antigravity.")}
@@ -1248,11 +1674,35 @@ final class HarnessRuntime: @unchecked Sendable {
             visionPrompt = "\nDo NOT call any tools or read any files. Use the provided Active URL, Numbered controls, and Visible screen text @(x,y) coordinates to reply immediately with ONLY the raw JSON object."
         }
 
+        final class AgyProcBox: @unchecked Sendable {
+            let lock = NSLock()
+            var proc:Process?
+            var cancelled = false
+            func set(_ p:Process) { lock.withLock { proc = p } }
+            func markCancelled() -> Process? { lock.withLock { cancelled = true; return proc } }
+            func wasCancelled() -> Bool { lock.withLock { cancelled } }
+        }
+        let procBox = AgyProcBox()
+
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 DispatchQueue.global(qos:.userInitiated).async {
+                    self.agyStreamSemaphore.wait()
+                    defer { self.agyStreamSemaphore.signal() }
+                    if Task.isCancelled || procBox.wasCancelled() {
+                        cont.resume(throwing:CancellationError())
+                        return
+                    }
+                    var startedProc:Process?
                     do {
-                        let (proc, inHandle, outHandle, turnNum, initialBuf) = try self.checkoutAgy(bin:bin, model:chosen)
+                        let (proc, inHandle, outHandle, turnNum, initialBuf) = try self.checkoutAgy(bin:bin, model:chosen, capabilities:capabilities)
+                        startedProc = proc
+                        procBox.set(proc)
+                        if Task.isCancelled || procBox.wasCancelled() {
+                            self.cancelAgyStream(ifMatches:proc)
+                            cont.resume(throwing:CancellationError())
+                            return
+                        }
 
                         let formatPrompt = lineDSL
                             ? "\(visionPrompt)\n\(context)"
@@ -1284,6 +1734,9 @@ final class HarnessRuntime: @unchecked Sendable {
                         }
 
                         while true {
+                            if Task.isCancelled || procBox.wasCancelled() {
+                                throw CancellationError()
+                            }
                             let ev = try Self.readJSONLine(from:outHandle, buffer:&localBuf, timeout:75)
                             if ev["event"] as? String == "result", let res = ev["result"] as? [String:Any] {
                                 let status = res["status"] as? String ?? ""
@@ -1297,13 +1750,24 @@ final class HarnessRuntime: @unchecked Sendable {
                             }
                         }
                     } catch {
-                        self.closeAgy(ifMatches:nil)
-                        cont.resume(throwing:error)
+                        let cancelled = procBox.wasCancelled() || error is CancellationError
+                        self.closeAgy(ifMatches:startedProc)
+                        if cancelled {
+                            cont.resume(throwing:CancellationError())
+                        } else {
+                            let diag = self.agyStderr.lastDiagnostic()
+                            if let mf = error as? ModelFailure, !diag.isEmpty, mf.description == "CLI session closed unexpectedly." {
+                                cont.resume(throwing:ModelFailure(description:"CLI session closed unexpectedly\(diag)."))
+                            } else {
+                                cont.resume(throwing:error)
+                            }
+                        }
                     }
                 }
             }
         } onCancel: {
-            self.reset()
+            let p = procBox.markCancelled()
+            if let p { self.cancelAgyStream(ifMatches:p) }
         }
     }
 
@@ -1345,14 +1809,15 @@ final class HarnessRuntime: @unchecked Sendable {
         let old:Process? = lock.withLock {
             guard target == nil || claudeProc === target else {return nil}
             let p = claudeProc
-            claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""
+            claudeProc = nil; claudeIn = nil; claudeOut = nil; claudeBuffer = Data(); claudeModel = ""; claudeTurnCount = 0
+            if claudeActiveProc === p {claudeActiveProc = nil}
             if activeProcess === p {activeProcess = nil}
             return p
         }
         if let old, old.isRunning {old.terminate()}
     }
 
-    private func ensureAgyLocked(bin:String, model:String) throws -> (Process, FileHandle, FileHandle) {
+    private func ensureAgyLocked(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle) {
         if let p = agyProc, p.isRunning, agyModel == model, let inH = agyIn, let outH = agyOut {
             return (p, inH, outH)
         }
@@ -1361,29 +1826,32 @@ final class HarnessRuntime: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath:bin)
         proc.currentDirectoryURL = visionDir
         proc.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
-        proc.arguments = Self.agyArguments(model:model, visionDir:visionDir.path)
-        let inPipe = Pipe(), outPipe = Pipe()
+        proc.arguments = Self.agyArguments(model:model, visionDir:visionDir.path, capabilities:capabilities)
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
+        proc.standardError = errPipe
+        agyStderr.clear()
         try proc.run()
+        agyStderr.drainAsync(handle:errPipe.fileHandleForReading)
         agyProc = proc
         agyIn = inPipe.fileHandleForWriting
         agyOut = outPipe.fileHandleForReading
         agyBuffer = Data()
         agyModel = model
         agyTurnCount = 0
+        agyStreamCancelled = false
         return (proc, inPipe.fileHandleForWriting, outPipe.fileHandleForReading)
     }
 
-    private func ensureAgy(bin:String, model:String) throws -> Process {
-        try lock.withLock { try ensureAgyLocked(bin:bin, model:model).0 }
+    private func ensureAgy(bin:String, model:String, capabilities:CLICapabilities?) throws -> Process {
+        try lock.withLock { try ensureAgyLocked(bin:bin, model:model, capabilities:capabilities).0 }
     }
 
-    private func checkoutAgy(bin:String, model:String) throws -> (Process, FileHandle, FileHandle, Int, Data) {
+    private func checkoutAgy(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle, Int, Data) {
         try lock.withLock {
-            let (proc, inH, outH) = try ensureAgyLocked(bin:bin, model:model)
+            let (proc, inH, outH) = try ensureAgyLocked(bin:bin, model:model, capabilities:capabilities)
             activeProcess = proc
             let turnNum = agyTurnCount
             agyTurnCount += 1
@@ -1393,11 +1861,17 @@ final class HarnessRuntime: @unchecked Sendable {
         }
     }
 
-    private func askClaude(model:String, system:String, context:String, actions:[String], image:CGImage?) async throws -> String {
-        guard let bin = CLILocator.binary(for:.claudeCode) else {
+    private func claudeTimeout(for model:String) -> TimeInterval {
+        let low = model.lowercased()
+        return (low.contains("haiku") || low.contains("sonnet")) ? 45 : 75
+    }
+
+    private func askClaude(model:String, system:String, context:String, actions:[String], image:CGImage?, onDelta:(@Sendable (String) -> Void)? = nil) async throws -> String {
+        guard let bin = binaryResolver(.claudeCode) else {
             throw ModelFailure(description:"Claude Code CLI (claude) not found.")
         }
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.claudeCode) : model
+        let caps = CLICapabilities.resolve(executable:bin, backend:.claudeCode)
         let fullText = "\(system)\n\n\(batchInstruction(actions:actions))\n\n\(context)"
         var blocks:[[String:Any]] = []
         if let image, let jpeg = WindowReader.jpegData(image, quality:0.78) {
@@ -1418,49 +1892,175 @@ final class HarnessRuntime: @unchecked Sendable {
         var encodedLine = try JSONSerialization.data(withJSONObject:payload)
         encodedLine.append(10)
         let lineData = encodedLine
+        let timeoutSec = claudeTimeout(for:chosen)
+
+        final class ClaudeProcBox: @unchecked Sendable {
+            let lock = NSLock()
+            var proc:Process?
+            var cancelled = false
+            func set(_ p:Process) { lock.withLock { proc = p } }
+            func markCancelled() -> Process? { lock.withLock { cancelled = true; return proc } }
+            func wasCancelled() -> Bool { lock.withLock { cancelled } }
+        }
+        let procBox = ClaudeProcBox()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
                 DispatchQueue.global(qos:.userInitiated).async {
+                    self.claudeRPCSemaphore.wait()
+                    defer { self.claudeRPCSemaphore.signal() }
+                    if Task.isCancelled || procBox.wasCancelled() {
+                        cont.resume(throwing:CancellationError())
+                        return
+                    }
                     var startedProc:Process?
                     do {
-                        let (proc, inHandle, outHandle, initialBuf) = try self.checkoutClaude(bin:bin, model:chosen)
+                        let (proc, inHandle, outHandle, initialBuf) = try self.checkoutClaude(bin:bin, model:chosen, capabilities:caps)
                         startedProc = proc
+                        procBox.set(proc)
+                        if Task.isCancelled || procBox.wasCancelled() {
+                            self.closeClaude(ifMatches:proc)
+                            cont.resume(throwing:CancellationError())
+                            return
+                        }
                         try inHandle.write(contentsOf:lineData)
 
                         var localBuf = initialBuf
+                        var sawPartial = false
+                        var streamedChunks:[String] = []
+                        var assistantChunks:[String] = []
                         defer {
-                            self.lock.withLock {
-                                guard self.claudeProc === proc else {return}
+                            let shouldRotate:Bool = self.lock.withLock {
+                                guard self.claudeProc === proc else {return false}
                                 self.claudeBuffer = localBuf
+                                if self.claudeActiveProc === proc {self.claudeActiveProc = nil}
                                 if self.activeProcess === proc {self.activeProcess = nil}
+                                return self.claudeTurnCount >= Self.maxClaudeTurns
+                            }
+                            if shouldRotate {
+                                self.closeClaude(ifMatches:proc)
                             }
                         }
 
                         while true {
-                            let ev = try Self.readJSONLine(from:outHandle, buffer:&localBuf, timeout:60)
-                            if ev["type"] as? String == "result" {
-                                if ev["is_error"] as? Bool == true {
-                                    let err = ev["result"] as? String ?? "Claude Code failed. Run 'claude auth login' in Terminal."
-                                    throw ModelFailure(description:CLILocator.friendlyCLIError(err))
+                            if Task.isCancelled || procBox.wasCancelled() {
+                                throw CancellationError()
+                            }
+                            let ev = try Self.readJSONLine(from:outHandle, buffer:&localBuf, timeout:timeoutSec)
+                            let parsed = Self.parseClaudeStreamEvent(ev, sawPartialDelta:sawPartial)
+                            if let d = parsed.delta {
+                                sawPartial = true
+                                streamedChunks.append(d)
+                                onDelta?(d)
+                            } else if let a = parsed.fallbackAssistantText {
+                                assistantChunks.append(a)
+                                onDelta?(a)
+                            }
+                            if parsed.finished {
+                                if let err = parsed.error {
+                                    throw ModelFailure(description:err)
                                 }
-                                let text = ev["result"] as? String ?? ""
-                                cont.resume(returning:text)
+                                let final:String
+                                if !streamedChunks.isEmpty {
+                                    final = streamedChunks.joined()
+                                } else if let res = parsed.resultText, !res.isEmpty {
+                                    final = res
+                                } else {
+                                    final = assistantChunks.joined()
+                                }
+                                cont.resume(returning:final)
                                 return
                             }
                         }
                     } catch {
+                        let cancelled = procBox.wasCancelled() || error is CancellationError
                         self.closeClaude(ifMatches:startedProc)
-                        cont.resume(throwing:error)
+                        if cancelled {
+                            cont.resume(throwing:CancellationError())
+                        } else {
+                            let diag = self.claudeStderr.lastDiagnostic()
+                            if let mf = error as? ModelFailure, !diag.isEmpty, mf.description == "CLI session closed unexpectedly." {
+                                cont.resume(throwing:ModelFailure(description:"CLI session closed unexpectedly\(diag)."))
+                            } else {
+                                cont.resume(throwing:error)
+                            }
+                        }
                     }
                 }
             }
         } onCancel: {
-            self.closeClaude(ifMatches:nil)
+            if let p = procBox.markCancelled() {
+                self.closeClaude(ifMatches:p)
+            }
         }
     }
 
-    private func ensureClaudeLocked(bin:String, model:String) throws -> (Process, FileHandle, FileHandle) {
+    /// Open a live delta stream over warm Claude Code (`--include-partial-messages` when supported, falling back to result text).
+    func startClaudeStream(
+        model:String,
+        system:String,
+        context:String,
+        actions:[String],
+        image:CGImage?
+    ) throws -> (stream:AsyncThrowingStream<String, Error>, cancel:@Sendable () -> Void) {
+        guard binaryResolver(.claudeCode) != nil else {
+            throw ModelFailure(description:"Claude Code CLI (claude) not found.")
+        }
+        let chosen = model.isEmpty ? CLILocator.defaultModel(for:.claudeCode) : model
+        final class StreamBox: @unchecked Sendable {
+            let continuation:AsyncThrowingStream<String, Error>.Continuation
+            var cancelledEarly = false
+            var emittedAny = false
+            let lock = NSLock()
+            init(continuation:AsyncThrowingStream<String, Error>.Continuation) {
+                self.continuation = continuation
+            }
+        }
+        var streamCont:AsyncThrowingStream<String, Error>.Continuation!
+        let stream = AsyncThrowingStream<String, Error> { streamCont = $0 }
+        let box = StreamBox(continuation:streamCont)
+
+        let workerTask = Task.detached(priority:.userInitiated) { [self] in
+            do {
+                let final = try await self.askClaude(
+                    model:chosen,
+                    system:system,
+                    context:context,
+                    actions:actions,
+                    image:image,
+                    onDelta:{ delta in
+                        let halted = box.lock.withLock { () -> Bool in
+                            if box.cancelledEarly { return true }
+                            box.emittedAny = true
+                            return false
+                        }
+                        if !halted {
+                            box.continuation.yield(delta)
+                        }
+                    }
+                )
+                let (halted, emitted) = box.lock.withLock { (box.cancelledEarly, box.emittedAny) }
+                if !halted && !emitted && !final.isEmpty {
+                    box.continuation.yield(final)
+                }
+                box.continuation.finish()
+            } catch {
+                let halted = box.lock.withLock { box.cancelledEarly }
+                if halted || error is CancellationError {
+                    box.continuation.finish()
+                } else {
+                    box.continuation.finish(throwing:error)
+                }
+            }
+        }
+        let cancelFn:@Sendable () -> Void = {
+            box.lock.withLock { box.cancelledEarly = true }
+            workerTask.cancel()
+        }
+        return (stream, cancelFn)
+    }
+
+    private func ensureClaudeLocked(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle) {
         if let p = claudeProc, p.isRunning, claudeModel == model, let inH = claudeIn, let outH = claudeOut {
             return (p, inH, outH)
         }
@@ -1469,51 +2069,70 @@ final class HarnessRuntime: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath:bin)
         proc.currentDirectoryURL = visionDir
         proc.environment = Self.cleanSubprocessEnvironment(scrubAPIKeys:true)
-        proc.arguments = [
-            "-p",
-            "--input-format","stream-json",
-            "--output-format","stream-json",
-            "--verbose",
-            "--tools","",
-            "--strict-mcp-config",
-            "--no-session-persistence",
-            "--disable-slash-commands",
-            "--effort","low",
-            "--model",model
-        ]
-        let inPipe = Pipe(), outPipe = Pipe()
+        proc.arguments = Self.claudeArguments(model:model, capabilities:capabilities)
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
         _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
+        proc.standardError = errPipe
+        claudeStderr.clear()
         try proc.run()
+        claudeStderr.drainAsync(handle:errPipe.fileHandleForReading)
         claudeProc = proc
         claudeIn = inPipe.fileHandleForWriting
         claudeOut = outPipe.fileHandleForReading
         claudeBuffer = Data()
         claudeModel = model
+        claudeTurnCount = 0
+        claudeCancelRequested = false
         return (proc, inPipe.fileHandleForWriting, outPipe.fileHandleForReading)
     }
 
-    private func ensureClaude(bin:String, model:String) throws -> Process {
-        try lock.withLock { try ensureClaudeLocked(bin:bin, model:model).0 }
+    private func ensureClaude(bin:String, model:String, capabilities:CLICapabilities?) throws -> Process {
+        try lock.withLock { try ensureClaudeLocked(bin:bin, model:model, capabilities:capabilities).0 }
     }
 
-    private func checkoutClaude(bin:String, model:String) throws -> (Process, FileHandle, FileHandle, Data) {
+    private func checkoutClaude(bin:String, model:String, capabilities:CLICapabilities?) throws -> (Process, FileHandle, FileHandle, Data) {
         try lock.withLock {
-            let (proc, inH, outH) = try ensureClaudeLocked(bin:bin, model:model)
+            let (proc, inH, outH) = try ensureClaudeLocked(bin:bin, model:model, capabilities:capabilities)
             activeProcess = proc
+            claudeActiveProc = proc
+            claudeTurnCount += 1
             let buf = claudeBuffer
             claudeBuffer = Data()
             return (proc, inH, outH, buf)
         }
     }
 
+    static func codexExecArguments(model:String, schemaPath:String, outPath:String, imagePath:String?, capabilities:CLICapabilities? = nil) -> [String] {
+        var args = ["exec"]
+        if capabilities?.supportsExecEphemeral ?? true {
+            args.append("--ephemeral")
+        }
+        args.append("--skip-git-repo-check")
+        if capabilities?.supportsExecIgnoreUserConfig ?? true {
+            args.append("--ignore-user-config")
+        }
+        args += [
+            "-s","read-only",
+            "-c","model_reasoning_effort=\"low\"",
+            "-m",model
+        ]
+        if capabilities?.supportsExecOutputSchema ?? true {
+            args += ["--output-schema",schemaPath]
+        }
+        args += ["-o",outPath]
+        if let imagePath { args += ["-i",imagePath] }
+        args.append("-")
+        return args
+    }
+
     private func askCodex(model:String, system:String, context:String, actions:[String], image:CGImage?) async throws -> String {
-        guard let bin = CLILocator.binary(for:.codexCLI) else {
+        guard let bin = binaryResolver(.codexCLI) else {
             throw ModelFailure(description:"Codex CLI not found.")
         }
         let chosen = model.isEmpty ? CLILocator.defaultModel(for:.codexCLI) : model
+        let caps = CLICapabilities.resolve(executable:bin, backend:.codexCLI)
         let imgFile = writeTempJPEG(image)
         let schemaFile = visionDir.appendingPathComponent("schema-\(UUID().uuidString.prefix(8)).json")
         let outFile = visionDir.appendingPathComponent("out-\(UUID().uuidString.prefix(8)).json")
@@ -1522,24 +2141,19 @@ final class HarnessRuntime: @unchecked Sendable {
             try? FileManager.default.removeItem(at:schemaFile)
             try? FileManager.default.removeItem(at:outFile)
         }
-        let schema = ModelConfig.batchSchema(actions:actions)
-        let schemaData = try JSONSerialization.data(withJSONObject:schema)
-        try schemaData.write(to:schemaFile, options:.atomic)
-        try? FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath:schemaFile.path)
-
-        var args = [
-            "exec",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--ignore-user-config",
-            "-s","read-only",
-            "-c","model_reasoning_effort=\"low\"",
-            "-m",chosen,
-            "--output-schema",schemaFile.path,
-            "-o",outFile.path
-        ]
-        if let imgFile {args += ["-i",imgFile.path]}
-        args.append("-")
+        if caps.supportsExecOutputSchema {
+            let schema = ModelConfig.batchSchema(actions:actions)
+            let schemaData = try JSONSerialization.data(withJSONObject:schema)
+            try schemaData.write(to:schemaFile, options:.atomic)
+            try? FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath:schemaFile.path)
+        }
+        let args = Self.codexExecArguments(
+            model:chosen,
+            schemaPath:schemaFile.path,
+            outPath:outFile.path,
+            imagePath:imgFile?.path,
+            capabilities:caps
+        )
         let prompt = "\(system)\n\n\(batchInstruction(actions:actions))\n\n\(context)"
 
         _ = try await CLILocator.runOneShot(executable:bin, args:args, stdin:Data(prompt.utf8), timeout:60, scrubAPIKeys:true)

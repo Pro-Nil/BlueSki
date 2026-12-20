@@ -376,6 +376,99 @@ import CoreGraphics
         check(ReflexEngine.containsSensitiveText("send to alice@example.com"),"filter email")
         check(ReflexEngine.containsSensitiveText("use key sk-1234567890abcdef"),"filter api key")
         check(ReflexEngine.containsSensitiveText("otp is 482910"),"filter otp digits")
+        check(ReflexEngine.containsSensitiveText("code \u{0660}\u{0661}\u{0662}\u{0663}\u{0664}"),"filter Arabic-Indic digits")
+        check(ReflexEngine.containsSensitiveText("code \u{06F0}\u{06F1}\u{06F2}\u{06F3}\u{06F4}"),"filter Extended Arabic-Indic digits")
+        check(ReflexEngine.containsSensitiveText("code \u{0966}\u{0967}\u{0968}\u{0969}\u{096A}"),"filter Devanagari digits")
+        check(ReflexEngine.containsSensitiveText("code \u{09E6}\u{09E7}\u{09E8}\u{09E9}\u{09EA}"),"filter Bengali digits")
+        check(ReflexEngine.containsSensitiveText("code \u{FF10}\u{FF11}\u{FF12}\u{FF13}\u{FF14}"),"filter fullwidth digits")
+        check(ReflexEngine.containsSensitiveText("ref \u{2160}\u{2161}\u{2162}\u{2163}\u{2164}"),"preserve Unicode Roman numeral rejection")
+        check(ReflexEngine.containsSensitiveText("ref \u{00B9}\u{00B2}\u{00B3}\u{2074}\u{2075}"),"preserve Unicode superscript numeral rejection")
+        check(!ReflexEngine.containsSensitiveText("code \u{0660}\u{0661}\u{0662}\u{0663}"),"allow 4 Unicode digits")
+        check(!ReflexEngine.containsSensitiveText("open caf\u{00E9} menu"),"allow non-ASCII text without digits")
+        r2.learn(intent:"open portal \u{0966}\u{0967}\u{0968}\u{0969}\u{096A}", app:"Safari", host:"example.org", steps:[ReflexStep(kind:"visit", value:"https://example.org/")], verified:true)
+        check(r2.count() == 0,"never store non-ASCII digit intent")
+        // Multi-display target selection (primary + right external + negative-X left monitor)
+        let dPrimary = CGRect(x:0, y:0, width:1512, height:982)
+        let dRight = CGRect(x:1512, y:0, width:1920, height:1080)
+        let dLeft = CGRect(x:-1440, y:-100, width:1440, height:900)
+        let allDisplays = [dPrimary, dRight, dLeft]
+        check(MacTools.selectDisplayIndex(displayFrames:[], targetWindowFrame:dPrimary, cursorPoint:.zero) == nil, "empty displays return nil")
+        check(MacTools.selectDisplayIndex(displayFrames:allDisplays, targetWindowFrame:CGRect(x:1600, y:100, width:800, height:600), cursorPoint:CGPoint(x:100, y:100)) == 1, "pick right external display matching target window over cursor")
+        check(MacTools.selectDisplayIndex(displayFrames:allDisplays, targetWindowFrame:CGRect(x:-1200, y:50, width:900, height:600), cursorPoint:nil) == 2, "pick left negative-X display matching target window")
+        check(MacTools.selectDisplayIndex(displayFrames:allDisplays, targetWindowFrame:CGRect(x:1350, y:100, width:600, height:500), cursorPoint:nil) == 1, "pick display with largest overlap across bezel")
+        check(MacTools.selectDisplayIndex(displayFrames:allDisplays, targetWindowFrame:nil, cursorPoint:CGPoint(x:-500, y:200)) == 2, "fall back to cursor display when no target window")
+        check(MacTools.selectDisplayIndex(displayFrames:allDisplays, targetWindowFrame:nil, cursorPoint:CGPoint(x:9999, y:9999)) == 0, "fall back to primary display when cursor outside all frames")
+
+        // End-to-end screenshot -> crop -> pixel -> NormalizedPoint -> global desktop point mapping across mixed scales & origins
+        let displaysWithScale:[(id:UInt32, frame:CGRect, scale:CGFloat)] = [
+            (1, CGRect(x:0, y:0, width:1512, height:982), 2.0),         // primary Retina
+            (2, CGRect(x:1512, y:-98, width:1920, height:1080), 1.0),   // right 1x nonzero Y
+            (3, CGRect(x:-1440, y:-100, width:1440, height:900), 2.0),  // left 2x negative X & Y
+            (4, CGRect(x:0, y:-1440, width:2560, height:1440), 2.0),    // above 2x negative Y
+            (5, CGRect(x:100, y:982, width:1280, height:720), 1.0),     // below 1x positive Y
+        ]
+        let screenDescs = displaysWithScale.map { (displayID:$0.id, backingScaleFactor:$0.scale) }
+        let framesOnly = displaysWithScale.map(\.frame)
+        check(MacTools.resolvedScale(forDisplayID:999, screens:screenDescs) == 2, "missing displayID falls back to 2x scale")
+        check(MacTools.resolvedScale(forDisplayID:7, screens:[(7, 3.0)]) == 2, "3x scale clamps to 2x")
+        check(MacTools.resolvedScale(forDisplayID:8, screens:[(8, 1.0)]) == 1, "1x scale stays 1x")
+
+        for d in displaysWithScale {
+            let win = CGRect(x:d.frame.minX + 120, y:d.frame.minY + 80, width:min(800, d.frame.width - 200), height:min(600, d.frame.height - 160))
+            let pickedIdx = MacTools.selectDisplayIndex(displayFrames:framesOnly, targetWindowFrame:win, cursorPoint:.zero)
+            check(pickedIdx.map { displaysWithScale[$0].id } == d.id, "display \(d.id) selected for window on \(d.frame)")
+            let scale = MacTools.resolvedScale(forDisplayID:d.id, screens:screenDescs)
+            check(scale == Int(d.scale), "display \(d.id) resolves exact scale \(Int(d.scale))")
+
+            let imgSize = CGSize(width:d.frame.width * CGFloat(scale), height:d.frame.height * CGFloat(scale))
+            // Known target point inside window (75% across, 60% down of display)
+            let targetGlobal = CGPoint(x:d.frame.minX + d.frame.width * 0.75, y:d.frame.minY + d.frame.height * 0.60)
+            let fullPixel = CGPoint(
+                x:(targetGlobal.x - d.frame.minX) * CGFloat(scale),
+                y:(targetGlobal.y - d.frame.minY) * CGFloat(scale)
+            )
+            // Full screenshot -> global point & NormalizedPoint round-trip
+            let directGlobal = MacTools.globalPoint(fromImagePixel:fullPixel, imageSize:imgSize, sourceBounds:d.frame)
+            check(abs(directGlobal.x - targetGlobal.x) < 0.001 && abs(directGlobal.y - targetGlobal.y) < 0.001, "full capture pixel round-trip exact on display \(d.id)")
+            if let norm = MacTools.normalizedPoint(fromImagePixel:fullPixel, imageSize:imgSize) {
+                let mapped = norm.screenPoint(in:d.frame)
+                check(abs(mapped.x - targetGlobal.x) < 2.0 && abs(mapped.y - targetGlobal.y) < 2.0, "NormalizedPoint round-trip <2pt on display \(d.id)")
+            } else {
+                check(false, "normalizedPoint returned nil for display \(d.id)")
+            }
+
+            // Cropped region (x=250, y=200, w=600, h=500 -> covers targetGlobal at 750, 600)
+            let cRect = MacTools.cropRect(imageSize:imgSize, normX:250, normY:200, normW:600, normH:500)
+            check(cRect.minX >= 0 && cRect.minY >= 0 && cRect.maxX <= imgSize.width && cRect.maxY <= imgSize.height, "cropRect stays in image bounds on display \(d.id)")
+            let cropBounds = MacTools.globalBounds(ofCropRect:cRect, inImageSize:imgSize, sourceBounds:d.frame)
+            let cropPixel = CGPoint(x:fullPixel.x - cRect.minX, y:fullPixel.y - cRect.minY)
+            let cropGlobal = MacTools.globalPoint(fromImagePixel:cropPixel, imageSize:cRect.size, sourceBounds:cropBounds)
+            check(abs(cropGlobal.x - targetGlobal.x) < 0.01 && abs(cropGlobal.y - targetGlobal.y) < 0.01, "cropped pixel maps back to exact global point on display \(d.id)")
+            if let cropNorm = MacTools.normalizedPoint(fromImagePixel:cropPixel, imageSize:cRect.size) {
+                let cropActionPt = cropNorm.screenPoint(in:cropBounds)
+                check(abs(cropActionPt.x - targetGlobal.x) < 2.0 && abs(cropActionPt.y - targetGlobal.y) < 2.0, "cropped NormalizedPoint maps within <2pt on display \(d.id)")
+            } else {
+                check(false, "crop normalizedPoint returned nil for display \(d.id)")
+            }
+
+            // Window-relative capture (independent of display scale/origin)
+            let winTarget = CGPoint(x:win.minX + win.width * 0.35, y:win.minY + win.height * 0.80)
+            let ratio = min(1.5, 1600.0 / max(win.width, win.height))
+            let winImgSize = CGSize(width:(win.width * ratio).rounded(), height:(win.height * ratio).rounded())
+            let winPixel = CGPoint(
+                x:(winTarget.x - win.minX) * (winImgSize.width / win.width),
+                y:(winTarget.y - win.minY) * (winImgSize.height / win.height)
+            )
+            if let winNorm = MacTools.normalizedPoint(fromImagePixel:winPixel, imageSize:winImgSize) {
+                let winActionPt = winNorm.screenPoint(in:win)
+                check(abs(winActionPt.x - winTarget.x) < 1.5 && abs(winActionPt.y - winTarget.y) < 1.5, "window capture round-trip <1.5pt on display \(d.id)")
+            } else {
+                check(false, "win normalizedPoint returned nil for display \(d.id)")
+            }
+        }
+        // Tiny image clamp safety (prevents negative min(fw - 16, ...) on degenerate frames)
+        let tinyCrop = MacTools.cropRect(imageSize:CGSize(width:10, height:8), normX:500, normY:500, normW:500, normH:500)
+        check(tinyCrop.minX == 0 && tinyCrop.minY == 0 && tinyCrop.maxX <= 10 && tinyCrop.maxY <= 8, "tiny image cropRect stays cleanly clamped")
         r2.learn(intent:"open mail for alice@example.com", app:"Safari", host:"mail.google.com", steps:[ReflexStep(kind:"visit", value:"https://mail.google.com/")], verified:true)
         check(r2.count() == 0,"never store sensitive intent")
         let t0:TimeInterval = 1_700_000_000

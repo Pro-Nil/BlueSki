@@ -25,6 +25,6 @@ swiftc "${SWIFT_FLAGS[@]}" \
     "$SRC/StreamPlanner.swift" "$SRC/LocalModels.swift" "$SRC/AppNotesAndRoutines.swift" "$SRC/OnboardingAndUpdater.swift" \
     "$SRC/BlueskiLogo.swift" "$SRC/Agent.swift" "$SRC/Planner.swift" "$SRC/SpeechOutput.swift" "$SRC/Providers.swift" \
     "$SRC/HarnessBrains.swift" "$SRC/CodexAppServer.swift" "$SRC/ReflexEngine.swift" "$SRC/Bridge.swift" \
-    "$SRC/LiveScreenFeed.swift" "$SRC/FastActionDSL.swift" "$SRC/OpenAIResponsesSocket.swift" "$SRC/ContinuousLoopController.swift" \
+    "$SRC/LiveScreenFeed.swift" "$SRC/ScreenVideoEncoder.swift" "$SRC/MetalInkOverlay.swift" "$SRC/FastActionDSL.swift" "$SRC/OpenAIResponsesSocket.swift" "$SRC/ContinuousLoopController.swift" "$SRC/SoundTriggers.swift" "$SRC/VoiceCues.swift" \
     "$TESTS/BridgeTests.swift" -o "$dir/test"
 "$dir/test" "$MCP_BIN"

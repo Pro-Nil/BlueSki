@@ -54,6 +54,11 @@ import CryptoKit
             check(task.typingBlocker != nil,"Unacknowledged typing stays incomplete")
             task.typingUncertain = false
             check(task.typingBlocker == nil,"Observed progress allows the normal completion check")
+            var unleashedTask = Goal(request:request)
+            unleashedTask.enforceVisiblePassage = false
+            check(unleashedTask.typingBlocker == nil,"Unleash mode skips sentPassages gate when typeVisible is bypassed")
+            unleashedTask.typingUncertain = true
+            check(unleashedTask.typingBlocker != nil,"Unleash mode still surfaces uncertain typing state")
             check(Goal(request:"Type hello").typingBlocker == nil,"Ordinary dictation is unchanged")
             check(LiveDictation.extract(from:"type the visible") == nil,"Don't stream an unfinished prompt reference")
             check(LiveDictation.extract(from:"type the visible words",isFinal:true) == nil,"Route visual instruction to planner")
@@ -733,6 +738,110 @@ import CryptoKit
         check(s.verificationState == .executed,"Unavailable verdict never falsely promotes Executed to Verified")
         s.applyAsyncVerificationResult(token:UUID(), engineLabel:"Codex", verdict:.incomplete(reason:"stale"))
         check(s.verificationState == .executed,"Stale async verification token cannot overwrite newer session state")
+        check(TaskVerifier.formatIncompleteReply(reason:"No visible words have been typed yet.", finalReply:"No visible words have been typed yet.") == "No visible words have been typed yet.","Deduplicate identical attention reason and reply")
+        check(TaskVerifier.formatIncompleteReply(reason:"reported incomplete", finalReply:"Could not locate the input.") == "Could not locate the input.","Omit generic reported incomplete wrapper")
+        check(TaskVerifier.formatIncompleteReply(reason:"steps skipped", finalReply:"") == "Couldn't verify completion (steps skipped).","Keep concise fallback for short reason")
+        check(TaskVerifier.formatIncompleteReply(reason:"The page alone does not complete the task.", finalReply:"") == "The page alone does not complete the task.","Keep full sentence reason directly when reply is empty")
+        s.expanded = false
+        s.endGoal("Needs attention · Codex", response:"The page alone does not complete the task. No visible words have been typed yet.", badge:.needsAttention)
+        check(!s.expanded && s.toastVisible,"Short attention message uses toast instead of covering target window")
+
+        // 10f. Skydive-like VoiceCues, AudioLevelNormalizer, VoiceDrainPolicy, and ReflexEngine sensitive precheck parity
+        for cue in VoiceCue.allCases {
+            let wav = VoiceCues.synthesizeWAV(cue:cue)
+            check(wav.count > 44 && String(decoding:wav.prefix(4), as:UTF8.self) == "RIFF" && String(decoding:wav[8..<12], as:UTF8.self) == "WAVE", "VoiceCue \(cue.rawValue) generates valid RIFF/WAVE header")
+            let dataBytes = wav.count - 44
+            let durationMs = Double(dataBytes / 2) / 24.0
+            check(durationMs >= 45 && durationMs <= 165, "VoiceCue \(cue.rawValue) duration in crisp earcon range (\(durationMs) ms)")
+            var peak:Int16 = 0
+            wav.subdata(in:44..<wav.count).withUnsafeBytes { raw in
+                for sample in raw.bindMemory(to:Int16.self) {
+                    let mag = abs(Int(sample))
+                    if mag > Int(peak) { peak = Int16(min(Int(Int16.max), mag)) }
+                }
+            }
+            check(peak > 1000 && peak < 12000, "VoiceCue \(cue.rawValue) stays audible and non-clipping (peak \(peak))")
+        }
+        check(AudioLevelNormalizer.normalized(meanSquare:0) == 0.0, "Zero energy normalizes to 0")
+        check(AudioLevelNormalizer.normalized(meanSquare:.nan) == 0.0, "NaN energy normalizes safely to 0")
+        check(AudioLevelNormalizer.normalized(meanSquare:1.0) == 1.0, "Loud energy clamps at 1.0")
+        let midLvl = AudioLevelNormalizer.normalized(meanSquare:0.00031622776) // ~ -35 dB
+        check(midLvl > 0.4 && midLvl < 0.6, "Mid speech energy maps near center (\(midLvl))")
+        check(AudioLevelNormalizer.smoothed(current:0.0, target:1.0) > AudioLevelNormalizer.smoothed(current:1.0, target:0.0).distance(to:1.0), "Attack rises faster than release decays")
+        check(!VoiceDrainPolicy.shouldDeliver(elapsedMs:150, quietSinceLastPartialMs:150, maxDrainMs:VoiceDrainPolicy.pttMaxDrainMs, hasTranscript:true), "PTT drain waits past 150 ms")
+        check(VoiceDrainPolicy.shouldDeliver(elapsedMs:220, quietSinceLastPartialMs:270, maxDrainMs:VoiceDrainPolicy.pttMaxDrainMs, hasTranscript:true), "PTT drain exits early once trailing partial goes quiet")
+        check(!VoiceDrainPolicy.shouldDeliver(elapsedMs:260, quietSinceLastPartialMs:80, maxDrainMs:VoiceDrainPolicy.pttMaxDrainMs, hasTranscript:true), "PTT drain stays open while trailing partials arrive")
+        check(VoiceDrainPolicy.shouldDeliver(elapsedMs:620, quietSinceLastPartialMs:10, maxDrainMs:VoiceDrainPolicy.pttMaxDrainMs, hasTranscript:true), "PTT drain respects hard ceiling")
+        check(VoiceDrainPolicy.shouldDeliver(elapsedMs:330, quietSinceLastPartialMs:330, maxDrainMs:VoiceDrainPolicy.pttMaxDrainMs, hasTranscript:false), "PTT empty drain exits cleanly at 320 ms")
+        check(!VoiceDrainPolicy.shouldDeliver(elapsedMs:220, quietSinceLastPartialMs:220, maxDrainMs:VoiceDrainPolicy.handsFreeMaxDrainMs, hasTranscript:true), "Hands-free drain preserves full 250 ms budget")
+        check(ReflexEngine.containsSensitiveText("email test@example.com"), "ReflexEngine still catches emails")
+        check(ReflexEngine.containsSensitiveText("use sk-1234567890abcdef"), "ReflexEngine still catches API tokens")
+        check(ReflexEngine.containsSensitiveText("code 987654"), "ReflexEngine still catches 5+ digit codes")
+        check(ReflexEngine.containsSensitiveText("code \u{0966}\u{0967}\u{0968}\u{0969}\u{096A}"), "ReflexEngine catches Devanagari digit codes")
+        check(ReflexEngine.containsSensitiveText("code \u{FF10}\u{FF11}\u{FF12}\u{FF13}\u{FF14}"), "ReflexEngine catches fullwidth digit codes")
+        check(ReflexEngine.containsSensitiveText("open password manager"), "ReflexEngine still catches secret words")
+        check(!ReflexEngine.containsSensitiveText("open chrome and check inbox"), "ReflexEngine skips regex cleanly on normal text")
+        check(!ReflexEngine.containsSensitiveText("open caf\u{00E9}"), "ReflexEngine allows non-ASCII commands without digits")
+
+        // 10g. CompanionOverlay cursor-tip anchor precision across displays (primary, above, below, left, right) & edge clipping
+        let primaryTop:CGFloat = 982
+        let multiDisplays:[CGRect] = [
+            CGRect(x:0, y:0, width:1512, height:982),       // primary
+            CGRect(x:0, y:-1080, width:1920, height:1080),  // above primary (negative Y)
+            CGRect(x:0, y:982, width:1920, height:1080),    // below primary (Y >= primaryH)
+            CGRect(x:-1440, y:-100, width:1440, height:900),// left of primary (negative X & Y)
+            CGRect(x:1512, y:-98, width:1920, height:1080), // right of primary (positive X, negative Y)
+        ]
+        for d in multiDisplays {
+            let samples:[CGPoint] = [
+                CGPoint(x:d.midX, y:d.midY),
+                CGPoint(x:d.midX, y:d.minY),
+                CGPoint(x:d.midX, y:d.minY + 5),
+                CGPoint(x:d.midX, y:d.maxY - 5),
+                CGPoint(x:d.midX, y:d.maxY - 1),
+                CGPoint(x:d.minX, y:d.minY),
+                CGPoint(x:d.maxX - 1, y:d.minY),
+                CGPoint(x:d.minX, y:d.maxY - 1),
+                CGPoint(x:d.maxX - 1, y:d.maxY - 1),
+            ]
+            for pt in samples {
+                let lay = CompanionOverlay.layout(for:pt, badgeWidth:96, screenTop:primaryTop, displayBoundsTopLeft:d)
+                let tipAppKit = CGPoint(x:lay.frame.minX + lay.anchorInPanel.x, y:lay.frame.minY + lay.anchorInPanel.y)
+                let tipCG = CGPoint(x:tipAppKit.x, y:primaryTop - tipAppKit.y)
+                check(abs(tipCG.x - pt.x) < 0.001 && abs(tipCG.y - pt.y) < 0.001, "Companion cursor tip locks to CG point \(pt) on display \(d)")
+                let cursorRect = CGRect(x:lay.anchorInPanel.x, y:lay.anchorInPanel.y - CompanionOverlay.cursorSize.height, width:CompanionOverlay.cursorSize.width, height:CompanionOverlay.cursorSize.height)
+                check(cursorRect.minX >= 0 && cursorRect.minY >= 0 && cursorRect.maxX <= lay.frame.width && cursorRect.maxY <= lay.frame.height, "Cursor layer stays unclipped inside panel for \(pt)")
+                check(lay.badgeFrame.minX >= 0 && lay.badgeFrame.minY >= 0 && lay.badgeFrame.maxX <= lay.frame.width && lay.badgeFrame.maxY <= lay.frame.height, "Badge stays inside panel bounds for \(pt)")
+                let badgeTopCG = primaryTop - (lay.frame.minY + lay.badgeFrame.maxY)
+                let badgeBotCG = primaryTop - (lay.frame.minY + lay.badgeFrame.minY)
+                check(badgeTopCG >= d.minY + 3.99 && badgeBotCG <= d.maxY - 3.99, "Badge stays vertically visible inside display \(d) at \(pt) (badge y=\(badgeTopCG)...\(badgeBotCG))")
+                if pt.x == d.maxX - 1 {
+                    check(lay.badgeOnLeft, "Badge flips left near right edge of display \(d)")
+                    let badgeMaxXCG = lay.frame.minX + lay.badgeFrame.maxX
+                    check(badgeMaxXCG < pt.x, "Left-flipped badge stays strictly left of cursor tip at \(pt)")
+                    let badgeMinXCG = lay.frame.minX + lay.badgeFrame.minX
+                    check(badgeMinXCG >= d.minX, "Left-flipped badge stays inside display minX at \(pt)")
+                } else if pt.x == d.minX {
+                    check(!lay.badgeOnLeft, "Badge stays right near left edge of display \(d)")
+                    let badgeMaxXCG = lay.frame.minX + lay.badgeFrame.maxX
+                    check(badgeMaxXCG <= d.maxX, "Right badge stays inside display maxX at \(pt)")
+                }
+                check(!lay.badgeFrame.intersects(cursorRect), "Badge does not overlap cursor arrow at \(pt)")
+            }
+            // Center interior keeps compact default 40 pt height
+            let midLay = CompanionOverlay.layout(for:CGPoint(x:d.midX, y:d.midY), badgeWidth:96, screenTop:primaryTop, displayBoundsTopLeft:d)
+            check(midLay.frame.height == CompanionOverlay.panelHeight && midLay.anchorInPanel.y == CompanionOverlay.anchorOffset.y, "Interior layout keeps default 40 pt height on \(d)")
+            // No-badge compact layout
+            let compact = CompanionOverlay.layout(for:CGPoint(x:d.midX, y:d.midY), badgeWidth:0, screenTop:primaryTop, displayBoundsTopLeft:d)
+            check(compact.badgeFrame == .zero && !compact.badgeOnLeft, "No-badge layout has zero badgeFrame")
+            let cTipCG = CGPoint(x:compact.frame.minX + compact.anchorInPanel.x, y:primaryTop - (compact.frame.minY + compact.anchorInPanel.y))
+            check(abs(cTipCG.x - d.midX) < 0.001 && abs(cTipCG.y - d.midY) < 0.001, "Compact cursor tip locks to display center \(d)")
+        }
+        s.liveAudioActive = true
+        let prevLiveTurn = s.liveTurnGeneration
+        s.cancelLiveAudioTurn("Stopped.")
+        check(s.liveTurnGeneration != prevLiveTurn && s.status == "Stopped." && s.liveAudioActive, "cancelLiveAudioTurn aborts turn without killing live session")
+        s.liveAudioActive = false
 
         // 10d. P1 Telemetry Accuracy: .unavailable & .pending NEVER inflate verified `ok` metrics!
         let strictUnavail = TaskVerifier.telemetryOutcome(mutating:true, strictVerify:true, hadFailures:false, truncated:false, verdict:.unavailable)
@@ -1368,6 +1477,14 @@ import CryptoKit
             check(FastActionDSL.parseLine("move +60,-40") == .command(Decision(action:"move", argument:"+60,-40")),"FastActionDSL parses relative move")
 
             check(VoiceTurn.isPauseCommand("Hold on") && VoiceTurn.isPauseCommand("Pause task"),"Detects pause phrases")
+            check(VoiceTurn.ready("pause task",stable:0.36,quiet:0.26,pace:.long),"Explicit pause stays fast even in Long mode")
+            check(VoiceTurn.ready("hold on",stable:0.36,quiet:0.26,pace:.relaxed),"Hold on stays fast in Relaxed mode")
+            check(!VoiceTurn.ready("pause",stable:0.15,quiet:0.15,pace:.quick),"Pause still allows brief breath")
+            check(!VoiceTurn.ready("wait",stable:0.36,quiet:0.26,pace:.quick),"Bare wait does not prematurely cut off 'wait 3 seconds...'")
+            check(!VoiceTurn.ready("please wait",stable:0.36,quiet:0.26,pace:.quick),"Polite bare wait does not prematurely cut off longer clause")
+            var pauseIntent = SpeechIntent()
+            pauseIntent.revised(gaps:[2.0])
+            check(pauseIntent.ready("pause task",stable:0.36,quiet:0.26,pace:.long),"SpeechIntent lets explicit pause bypass learned gap")
             check(VoiceTurn.isResumeCommand("Continue") && VoiceTurn.isResumeCommand("Keep going"),"Detects resume phrases")
             check(VoiceTurn.isStatusQuestion("What are you doing?") && VoiceTurn.isStatusQuestion("Progress"),"Detects status questions")
             check(VoiceTurn.isPausedReadOnlyQuestion("What did you click?"),"Detects read-only question on paused task")
@@ -1493,6 +1610,608 @@ import CryptoKit
                 receiptSeq:1
             )
             check(!gateOutcome.ok && gateOutcome.receipt.blockedBySafety && sgSession.pending == nil,"Two-Tier Safety Gate blocks unrequested hijack navigation on injection screen")
+        }
+
+        // 25. Clean-Room Streaming Coordinator: Ordering, Bounded Backpressure, Cancellation, Privacy Pause & Failure Recovery
+        do {
+            func makeSyntheticFrame(seed: UInt8) -> (CGImage, [UInt8]) {
+                let ctx = CGContext(
+                    data:nil, width:64, height:64, bitsPerComponent:8, bytesPerRow:0,
+                    space:CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue
+                )!
+                ctx.setFillColor(red:CGFloat(seed) / 255.0, green:CGFloat((seed &* 7) & 0xFF) / 255.0, blue:CGFloat(255 &- seed) / 255.0, alpha:1)
+                ctx.fill(CGRect(x:0, y:0, width:64, height:64))
+                let img = ctx.makeImage()!
+                return (img, FrameGate.sample(img)!)
+            }
+
+            let coord = FrameFeedCoordinator(threshold:4, minChangedFraction:0.002, maxWaiters:2)
+            let f1 = makeSyntheticFrame(seed:10)
+            let f2 = makeSyntheticFrame(seed:140)
+            let f3 = makeSyntheticFrame(seed:240)
+
+            // Ordering: malformed grid is rejected without poisoning lastGrid, and stale out-of-order frame is dropped
+            check(coord.ingest(pid:100, windowID:7, image:f1.0, grid:[UInt8](repeating:0, count:12), nowMs:50) == nil,"Coordinator rejects malformed grid before poisoning state")
+            let k1 = coord.ingest(pid:100, windowID:7, image:f1.0, grid:f1.1, nowMs:1000)
+            check(k1?.sequence == 1,"First valid frame accepted with sequence 1")
+            let stale = coord.ingest(pid:100, windowID:7, image:f2.0, grid:f2.1, nowMs:950)
+            check(stale == nil && coord.telemetry.staleFramesDropped == 1 && coord.latestSequence == 1,"Out-of-order stale frame dropped without overwriting newer frame")
+            check(coord.takeLatest(for:999, windowID:7, allowSame:true, afterSequence:0, nowMs:1010) == nil,"Target-mismatched takeLatest returns nil")
+            check(coord.telemetry.lastFrameInjectedMs == 0,"Target-mismatched takeLatest does not advance injection metadata")
+
+            // Slow consumer / bounded backpressure: 50 changed frames overwrite O(1) latest, counting 49 drops
+            for i in 1...50 {
+                let s = UInt8((i * 5) % 256)
+                let fi = makeSyntheticFrame(seed:s)
+                _ = coord.ingest(pid:100, windowID:7, image:fi.0, grid:fi.1, nowMs:Int64(1100 + i))
+            }
+            let telAfterBurst = coord.telemetry
+            // Frame 1 was never consumed, so frames 2..51 each overwrote an unconsumed frame -> 50 drops total
+            check(telAfterBurst.framesDroppedBackpressure == 50,"Slow consumer counts every newest-frame-wins overwrite")
+            let consumed = coord.takeLatest(for:100, windowID:7, allowSame:true, afterSequence:0, nowMs:2000)
+            check(consumed?.sequence == 51,"Slow consumer receives only newest frame #51 (bounded O(1) queue)")
+            let afterConsume = coord.ingest(pid:100, windowID:7, image:f3.0, grid:f3.1, nowMs:2010)
+            check(afterConsume?.sequence == 52 && coord.telemetry.framesDroppedBackpressure == 50,"Post-consume frame does not falsely increment backpressure drops")
+            _ = coord.takeLatest(for:100, windowID:7, allowSame:true, afterSequence:0, nowMs:2020)
+
+            // Waiter target isolation + wake advancing lastInjectedSequence
+            let seqBeforeWake = coord.latestSequence
+            let wrongWaiter = Task {
+                await coord.awaitFrame(pid:200, windowID:9, afterSequence:0, maxWaitMs:80)
+            }
+            let rightWaiter = Task {
+                await coord.awaitFrame(pid:100, windowID:7, afterSequence:seqBeforeWake, maxWaitMs:300)
+            }
+            try await Task.sleep(nanoseconds:10_000_000)
+            let wakeFrame = makeSyntheticFrame(seed:35)
+            _ = coord.ingest(pid:100, windowID:7, image:wakeFrame.0, grid:wakeFrame.1, nowMs:2100)
+            let rightOutcome = await rightWaiter.value
+            let wrongOutcome = await wrongWaiter.value
+            if case .frame(let wf) = rightOutcome {
+                check(wf.sequence == seqBeforeWake + 1,"Matching waiter wakes with exact new sequence")
+            } else {
+                check(false,"Matching waiter did not receive frame")
+            }
+            if case .timeout = wrongOutcome {
+                check(true,"Non-matching window waiter does not receive another window's frame")
+            } else {
+                check(false,"Non-matching waiter received unexpected outcome")
+            }
+            let nextNoDrop = makeSyntheticFrame(seed:205)
+            _ = coord.ingest(pid:100, windowID:7, image:nextNoDrop.0, grid:nextNoDrop.1, nowMs:2110)
+            check(coord.telemetry.framesDroppedBackpressure == 50,"Frame delivered directly to waiter counts as injected (no false backpressure drop)")
+
+            // Waiter cap backpressure (maxWaiters = 2)
+            let cap1 = Task { await coord.awaitFrame(pid:100, windowID:7, afterSequence:coord.latestSequence, maxWaitMs:500) }
+            let cap2 = Task { await coord.awaitFrame(pid:100, windowID:7, afterSequence:coord.latestSequence, maxWaitMs:500) }
+            try await Task.sleep(nanoseconds:10_000_000)
+            let rejected = await coord.awaitFrame(pid:100, windowID:7, afterSequence:coord.latestSequence, maxWaitMs:500)
+            if case .backpressureLimited = rejected {
+                check(coord.telemetry.waitersRejected == 1,"Waiter beyond maxWaiters fails fast with backpressureLimited")
+            } else {
+                check(false,"Third waiter was not backpressure-limited")
+            }
+            // Task cancellation wakes immediately and clears activeWaiterCount
+            let cancelStart = DispatchTime.now().uptimeNanoseconds
+            cap1.cancel()
+            let cap1Out = await cap1.value
+            let cancelMs = Double(DispatchTime.now().uptimeNanoseconds &- cancelStart) / 1_000_000.0
+            if case .cancelled = cap1Out {
+                check(cancelMs < 50.0,"Cancelled waiter wakes immediately (<50ms)")
+            } else {
+                check(false,"Cancelled waiter returned unexpected outcome")
+            }
+            // clear() returns .stopped (distinct from .privacyPaused)
+            coord.clear()
+            let cap2Out = await cap2.value
+            if case .stopped = cap2Out {
+                check(coord.activeWaiterCount == 0,"clear() wakes waiters with .stopped and leaves zero dangling waiters")
+            } else {
+                check(false,"clear() returned unexpected outcome instead of .stopped")
+            }
+
+            // Privacy pause scrubs buffered frames & speech onset and wakes active waiters immediately
+            let pFrame = makeSyntheticFrame(seed:77)
+            _ = coord.ingest(pid:100, windowID:7, image:pFrame.0, grid:pFrame.1, nowMs:2200)
+            _ = coord.captureSpeechOnset()
+            let pWaiter = Task { await coord.awaitFrame(pid:100, windowID:7, afterSequence:coord.latestSequence, maxWaitMs:500) }
+            try await Task.sleep(nanoseconds:10_000_000)
+            let pauseStart = DispatchTime.now().uptimeNanoseconds
+            coord.setPrivacyPaused(true)
+            let pOut = await pWaiter.value
+            let pauseMs = Double(DispatchTime.now().uptimeNanoseconds &- pauseStart) / 1_000_000.0
+            if case .privacyPaused = pOut {
+                check(pauseMs < 50.0 && coord.consumeSpeechOnset() == nil && coord.takeLatest(for:100, windowID:7, allowSame:true, afterSequence:0, nowMs:2250) == nil,"Privacy pause wakes waiter immediately and scrubs buffered/onset pixels")
+            } else {
+                check(false,"Privacy pause returned unexpected outcome")
+            }
+            coord.setPrivacyPaused(false)
+
+            // Stream error redacts secrets, wakes waiters immediately, fails fast until cleared/recovered
+            let errWaiter = Task { await coord.awaitFrame(pid:100, windowID:7, afterSequence:coord.latestSequence, maxWaitMs:500) }
+            try await Task.sleep(nanoseconds:10_000_000)
+            let errStart = DispatchTime.now().uptimeNanoseconds
+            coord.noteError("stream failed with sk-1234567890abcdefghij")
+            let errOut = await errWaiter.value
+            let errMs = Double(DispatchTime.now().uptimeNanoseconds &- errStart) / 1_000_000.0
+            if case .streamError(let msg) = errOut {
+                check(errMs < 50.0 && !msg.contains("sk-1234567890") && coord.telemetry.lastError == msg,"Stream error redacts secret and wakes waiter immediately")
+            } else {
+                check(false,"Stream error returned unexpected outcome")
+            }
+            let fastFailStart = DispatchTime.now().uptimeNanoseconds
+            let fastFailOut = await coord.awaitFrame(pid:100, windowID:7, afterSequence:0, maxWaitMs:500)
+            let fastFailMs = Double(DispatchTime.now().uptimeNanoseconds &- fastFailStart) / 1_000_000.0
+            if case .streamError = fastFailOut {
+                check(fastFailMs < 20.0,"Subsequent awaitFrame fails fast while streamError is active")
+            } else {
+                check(false,"Subsequent awaitFrame did not fail fast on active streamError")
+            }
+            coord.clearError()
+            let recFrame = makeSyntheticFrame(seed:190)
+            let rec = coord.ingest(pid:100, windowID:7, image:recFrame.0, grid:recFrame.1, nowMs:2300)
+            check(rec != nil && coord.telemetry.lastError == nil,"Coordinator recovers cleanly after clearError() and next valid frame")
+        }
+
+        // 26. Antigravity, Claude Code & Codex Compatibility: Capability Checks, Streaming, Safe Fallback & Cancellation (Offline Synthetic Mocks Only)
+        do {
+            let tmpRoot = URL(fileURLWithPath:NSTemporaryDirectory()).appendingPathComponent("blueski-cli-compat-\(UUID().uuidString.prefix(8))", isDirectory:true)
+            try FileManager.default.createDirectory(at:tmpRoot, withIntermediateDirectories:true)
+            defer { try? FileManager.default.removeItem(at:tmpRoot) }
+
+            func writeMockCLI(_ name:String, body:String) throws -> String {
+                let url = tmpRoot.appendingPathComponent(name)
+                try body.write(to:url, atomically:true, encoding:.utf8)
+                try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath:url.path)
+                return url.path
+            }
+
+            // 26a. Pure capability parsing (modern vs legacy) + effort slug handling + bundle layout discovery
+            let agyModernCaps = CLICapabilities.parse(
+                backend:.antigravity,
+                helpText:"Usage of agy:\n  --effort  level\n  --disable-slash-commands\n  --input-format stream-json\n  --output-format stream-json\nAvailable subcommands:\n  acp  Start ACP server\n",
+                subcommandHelpText:"  --stdio  Use stdio\n  --include-default-customizations  Include defaults\n  --disable-telemetry  Disable telemetry\n"
+            )
+            check(agyModernCaps.supportsACP && agyModernCaps.supportsACPStdio && agyModernCaps.supportsACPDisableTelemetry && agyModernCaps.supportsStreamJSON,"CLICapabilities parses modern agy flags")
+            let agyLegacyCaps = CLICapabilities.parse(backend:.antigravity, helpText:"Usage of agy:\n  --input-format stream-json\n  --output-format stream-json\n")
+            check(!agyLegacyCaps.supportsACP && !agyLegacyCaps.supportsEffort && !agyLegacyCaps.supportsDisableSlashCommands,"CLICapabilities detects legacy agy without ACP")
+            let agyMaxArgs = HarnessRuntime.agyArguments(model:"gemini-4-hydrogen-max", visionDir:"/tmp/v", capabilities:agyModernCaps)
+            let agyNoneArgs = HarnessRuntime.agyArguments(model:"gemini-4-hydrogen-none", visionDir:"/tmp/v", capabilities:agyModernCaps)
+            check(!agyMaxArgs.contains("--effort=low") && !agyNoneArgs.contains("--effort=low"),"agyArguments omits --effort=low for -max and -none slugs")
+            let agyLegArgs = HarnessRuntime.agyArguments(model:"gemini-pro", visionDir:"/tmp/v", capabilities:agyLegacyCaps)
+            check(!agyLegArgs.contains("--effort=low") && !agyLegArgs.contains("--disable-slash-commands"),"agyArguments omits unsupported flags on legacy agy")
+
+            let claudeModernCaps = CLICapabilities.parse(
+                backend:.claudeCode,
+                helpText:"--input-format <f>\n--output-format <f>\nstream-json\n--include-partial-messages\n--effort <l>\n--disable-slash-commands\n--strict-mcp-config\n--no-session-persistence\n--tools <t>\n"
+            )
+            let claudeModernArgs = HarnessRuntime.claudeArguments(model:"sonnet", capabilities:claudeModernCaps)
+            check(claudeModernArgs.contains("--include-partial-messages") && claudeModernArgs.contains("--effort") && !claudeModernArgs.contains("--bare"),"claudeArguments enables partial streaming without --bare (keeps subscription OAuth)")
+            let claudeLegacyCaps = CLICapabilities.parse(backend:.claudeCode, helpText:"--input-format <f>\n--output-format <f>\nstream-json\n")
+            let claudeLegacyArgs = HarnessRuntime.claudeArguments(model:"sonnet", capabilities:claudeLegacyCaps)
+            check(!claudeLegacyArgs.contains("--include-partial-messages") && !claudeLegacyArgs.contains("--effort") && !claudeLegacyArgs.contains("--tools"),"claudeArguments omits flags missing from legacy claude --help")
+
+            let codexModernCaps = CLICapabilities.parse(
+                backend:.codexCLI,
+                helpText:"Commands:\n  app-server  Run app server\n  exec  Run non-interactively\n",
+                subcommandHelpText:"  --stdio  Use stdio\n  --ephemeral  No persist\n  --ignore-user-config  Ignore config\n  --output-schema <F>\n"
+            )
+            check(codexModernCaps.supportsAppServer && codexModernCaps.supportsAppServerStdio && codexModernCaps.supportsExecEphemeral && codexModernCaps.supportsExecIgnoreUserConfig && codexModernCaps.supportsExecOutputSchema,"CLICapabilities parses modern codex flags")
+            let codexLegacyCaps = CLICapabilities.parse(backend:.codexCLI, helpText:"Commands:\n  exec  Run non-interactively\n")
+            check(!codexLegacyCaps.supportsAppServer && codexLegacyCaps.supportsExec,"CLICapabilities detects legacy codex without app-server")
+            let codexLegExecArgs = HarnessRuntime.codexExecArguments(model:"gpt-test", schemaPath:"/tmp/s.json", outPath:"/tmp/o.json", imagePath:nil, capabilities:codexLegacyCaps)
+            check(!codexLegExecArgs.contains("--ephemeral") && !codexLegExecArgs.contains("--ignore-user-config") && !codexLegExecArgs.contains("--output-schema"),"codexExecArguments omits unsupported legacy flags")
+
+            // Bundle discovery check for ChatGPT.app/Contents/Resources/codex-cli/bin/codex layout
+            let fakeApp = tmpRoot.appendingPathComponent("ChatGPT.app/Contents/Resources/codex-cli/bin", isDirectory:true)
+            try FileManager.default.createDirectory(at:fakeApp, withIntermediateDirectories:true)
+            let fakeNestedCodex = fakeApp.appendingPathComponent("codex")
+            try "#!/bin/sh\nexit 0\n".write(to:fakeNestedCodex, atomically:true, encoding:.utf8)
+            try FileManager.default.setAttributes([.posixPermissions:0o755], ofItemAtPath:fakeNestedCodex.path)
+            let foundNested = CLILocator.findExecutable(named:"codex", insideApp:tmpRoot.appendingPathComponent("ChatGPT.app"))
+            check(foundNested != nil && foundNested!.hasSuffix("/ChatGPT.app/Contents/Resources/codex-cli/bin/codex") && FileManager.default.isExecutableFile(atPath:foundNested!),"CLILocator.findExecutable discovers nested codex-cli/bin/codex inside app bundle")
+
+            // 26b. Pure ACP & Claude stream event parser checks
+            let acpCancelEv = HarnessRuntime.parseACPStreamEvent(["jsonrpc":"2.0","id":9,"result":["stopReason":"cancelled"]], requestID:9, expectedSessionID:"sid-1")
+            check(acpCancelEv.finished && acpCancelEv.cancelled && acpCancelEv.error == nil,"parseACPStreamEvent distinguishes stopReason=cancelled from empty success")
+            let acpSrvReq = HarnessRuntime.parseACPStreamEvent(["jsonrpc":"2.0","id":77,"method":"session/request_permission","params":[:]], requestID:9, expectedSessionID:"sid-1")
+            check(acpSrvReq.serverRequestID as? Int == 77 && acpSrvReq.serverMethod == "session/request_permission","parseACPStreamEvent flags server-initiated requests")
+
+            let claudeDelta = HarnessRuntime.parseClaudeStreamEvent(["type":"stream_event","event":["type":"content_block_delta","delta":["type":"text_delta","text":"{\"note\":\"hi\","]]], sawPartialDelta:false)
+            check(claudeDelta.delta == "{\"note\":\"hi\"," && !claudeDelta.finished,"parseClaudeStreamEvent extracts text_delta chunks")
+            let claudeDupAssistant = HarnessRuntime.parseClaudeStreamEvent(["type":"assistant","message":["content":[["type":"text","text":"dup"]]]], sawPartialDelta:true)
+            check(claudeDupAssistant.fallbackAssistantText == nil,"parseClaudeStreamEvent skips duplicate assistant block after partial deltas")
+            let claudeFallbackAssistant = HarnessRuntime.parseClaudeStreamEvent(["type":"assistant","message":["content":[["type":"text","text":"legacy"]]]], sawPartialDelta:false)
+            check(claudeFallbackAssistant.fallbackAssistantText == "legacy","parseClaudeStreamEvent keeps assistant text when partial deltas are absent")
+            let claudeErrRes = HarnessRuntime.parseClaudeStreamEvent(["type":"result","subtype":"error_during_execution","is_error":true,"errors":["quota exceeded"]], sawPartialDelta:false)
+            check(claudeErrRes.finished && claudeErrRes.error != nil,"parseClaudeStreamEvent surfaces Claude error results")
+
+            // 26c. Codex pure helpers: model selection & JSON-string tool arguments
+            let codexParsedModels = CodexAppServer.parseModelRows([
+                ["id":"model-no-modalities"],
+                ["id":"model-text-only", "inputModalities":["text"]],
+                ["id":"model-prio", "inputModalities":["text","image"], "serviceTiers":[["id":"priority"]], "supportedReasoningEfforts":[["reasoningEffort":"none"]]]
+            ])
+            check(codexParsedModels.count == 2 && codexParsedModels.contains(where:{$0.id == "model-no-modalities"}) && !codexParsedModels.contains(where:{$0.id == "model-text-only"}),"parseModelRows preserves rows missing inputModalities while excluding explicit text-only models")
+            let fallbackModel = CodexAppServer.selectModel(requested:"custom-x", models:[])
+            check(!fallbackModel.hasPriority && fallbackModel.fastestEffort == "low","selectModel falls back safely to non-priority low effort")
+            let strArgs = CodexAppServer.parseToolArguments(#"{"op":"list","path":"Desktop"}"#)
+            check(strArgs["op"] as? String == "list" && strArgs["path"] as? String == "Desktop","parseToolArguments decodes JSON-string tool arguments")
+
+            // Synthetic tiny 64x64 image for multimodal fallback checks
+            let synCtx = CGContext(data:nil, width:64, height:64, bitsPerComponent:8, bytesPerRow:0, space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+            synCtx.setFillColor(red:0.2, green:0.5, blue:0.8, alpha:1)
+            synCtx.fill(CGRect(x:0, y:0, width:64, height:64))
+            let synImg = synCtx.makeImage()!
+
+            // 26d. Antigravity ACP end-to-end mock (permission request reply, incremental deltas, clean cancel keeps warm PID!)
+            let agyACPMock = try writeMockCLI("mock-agy-acp", body:"""
+            #!/usr/bin/env python3
+            import json, sys, os, time
+            args = sys.argv[1:]
+            if args == ["--help"]:
+                print("Usage of agy:\\n  --effort level\\n  --disable-slash-commands\\n  --input-format stream-json\\n  --output-format stream-json\\nAvailable subcommands:\\n  acp  Start ACP")
+                sys.exit(0)
+            if args == ["acp", "--help"]:
+                print("  --stdio\\n  --include-default-customizations\\n  --disable-telemetry")
+                sys.exit(0)
+            if "acp" in args:
+                pid = os.getpid()
+                def send(o): sys.stdout.write(json.dumps(o) + "\\n"); sys.stdout.flush()
+                for line in sys.stdin:
+                    m = json.loads(line)
+                    method = m.get("method")
+                    rid = m.get("id")
+                    if method == "initialize":
+                        send({"jsonrpc":"2.0","id":rid,"result":{"agentCapabilities":{"promptCapabilities":{"image":True}}}})
+                    elif method == "session/new":
+                        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sid-test"}})
+                    elif method in ("session/set_model", "session/set_config_option"):
+                        send({"jsonrpc":"2.0","id":rid,"result":{}})
+                    elif method == "session/prompt":
+                        txt = m["params"]["prompt"][-1]["text"]
+                        if "TRIGGER_CANCEL" in txt:
+                            # Wait for session/cancel notification
+                            deadline = time.time() + 2.0
+                            while time.time() < deadline:
+                                raw = sys.stdin.readline()
+                                if not raw: break
+                                cm = json.loads(raw)
+                                if cm.get("method") == "session/cancel":
+                                    send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"cancelled"}})
+                                    break
+                            continue
+                        # Emit server-initiated permission request; client must answer instead of hanging!
+                        send({"jsonrpc":"2.0","id":9001,"method":"session/request_permission","params":{"sessionId":"sid-test"}})
+                        reply_line = sys.stdin.readline()
+                        perm_resp = json.loads(reply_line)
+                        if perm_resp.get("id") == 9001 and perm_resp.get("result",{}).get("outcome",{}).get("outcome") == "cancelled":
+                            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\\"note\\":\\"p" + str(pid) + "\\",\\"steps\\":[{\\"action\\":\\"answer\\""}}}})
+                            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":",\\"argument\\":\\"ok\\"}]}"}}}})
+                            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+                        else:
+                            send({"jsonrpc":"2.0","id":rid,"error":{"message":"bad permission reply"}})
+                sys.exit(0)
+            sys.exit(2)
+            """)
+            let agyRt = HarnessRuntime(binaryResolver:{ $0 == .antigravity ? agyACPMock : nil })
+            defer { agyRt.closeWorkers() }
+            let acpOut1 = try await agyRt.ask(backend:.antigravity, model:"gemini-4-hydrogen-low", system:"s", context:"hello", actions:["answer"], image:synImg)
+            check(acpOut1.contains("\"argument\":\"ok\""),"Antigravity ACP answers server permission request and streams deltas without deadlocking")
+            let cancelTask = Task {
+                try await agyRt.ask(backend:.antigravity, model:"gemini-4-hydrogen-low", system:"s", context:"TRIGGER_CANCEL", actions:["answer"], image:nil)
+            }
+            try await Task.sleep(nanoseconds:60_000_000)
+            cancelTask.cancel()
+            var sawACPCancel = false
+            do { _ = try await cancelTask.value } catch is CancellationError { sawACPCancel = true }
+            check(sawACPCancel,"Antigravity ACP maps stopReason=cancelled to CancellationError")
+            let acpOut2 = try await agyRt.ask(backend:.antigravity, model:"gemini-4-hydrogen-low", system:"s", context:"after-cancel", actions:["answer"], image:nil)
+            check(acpOut1 == acpOut2,"Antigravity ACP keeps the same warm process alive after clean cancellation")
+
+            // 26e. Antigravity ACP with promptCapabilities.image=false falls back to stream-json ONLY for images, keeping ACP for text
+            let agyNoImgMock = try writeMockCLI("mock-agy-noimg", body:"""
+            #!/usr/bin/env python3
+            import json, sys
+            args = sys.argv[1:]
+            if args == ["--help"]:
+                print("Usage:\\n  --input-format stream-json\\n  --output-format stream-json\\nAvailable subcommands:\\n  acp  Start ACP")
+                sys.exit(0)
+            if args == ["acp", "--help"]:
+                print("  --stdio")
+                sys.exit(0)
+            if "acp" in args:
+                def send(o): sys.stdout.write(json.dumps(o) + "\\n"); sys.stdout.flush()
+                for line in sys.stdin:
+                    m = json.loads(line)
+                    method = m.get("method"); rid = m.get("id")
+                    if method == "initialize":
+                        send({"jsonrpc":"2.0","id":rid,"result":{"agentCapabilities":{"promptCapabilities":{"image":False}}}})
+                    elif method == "session/new":
+                        send({"jsonrpc":"2.0","id":rid,"result":{"sessionId":"sid-txt"}})
+                    elif method in ("session/set_model","session/set_config_option"):
+                        send({"jsonrpc":"2.0","id":rid,"result":{}})
+                    elif method == "session/prompt":
+                        has_img = any(b.get("type") == "image" for b in m["params"]["prompt"])
+                        if has_img:
+                            send({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"image forbidden"}})
+                        else:
+                            send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-txt","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP_TEXT_OK"}}}})
+                            send({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}})
+                sys.exit(0)
+            for line in sys.stdin:
+                sys.stdout.write(json.dumps({"event":"result","result":{"status":"SUCCESS","response":"STREAM_JSON_IMG_OK"}}) + "\\n")
+                sys.stdout.flush()
+            """)
+            let agyNoImgRt = HarnessRuntime(binaryResolver:{ $0 == .antigravity ? agyNoImgMock : nil })
+            defer { agyNoImgRt.closeWorkers() }
+            let imgFb = try await agyNoImgRt.ask(backend:.antigravity, model:"m", system:"s", context:"img", actions:["answer"], image:synImg)
+            let txtAcp = try await agyNoImgRt.ask(backend:.antigravity, model:"m", system:"s", context:"txt", actions:["answer"], image:nil)
+            check(imgFb == "STREAM_JSON_IMG_OK" && txtAcp == "ACP_TEXT_OK","Antigravity falls back to stream-json for image when promptCapabilities.image=false without disabling ACP for text")
+
+            // 26f. Claude Code mock: partial streaming deltas, no dup assistant, rotation at 4 turns, legacy fallback, cancellation
+            let claudeMock = try writeMockCLI("mock-claude", body:"""
+            #!/usr/bin/env python3
+            import json, sys, os, time
+            args = sys.argv[1:]
+            if args == ["--help"]:
+                print("--input-format\\n--output-format\\nstream-json\\n--include-partial-messages\\n--effort\\n--disable-slash-commands\\n--strict-mcp-config\\n--no-session-persistence\\n--tools")
+                sys.exit(0)
+            pid = os.getpid()
+            for line in sys.stdin:
+                req = json.loads(line)
+                txt = req["message"]["content"][-1]["text"]
+                if "CLAUDE_ERR" in txt:
+                    sys.stderr.write("fatal auth sk-secret1234567890\\n"); sys.stderr.flush()
+                    sys.exit(1)
+                if "CLAUDE_SLOW" in txt:
+                    time.sleep(3.0)
+                    continue
+                def emit(o): sys.stdout.write(json.dumps(o) + "\\n"); sys.stdout.flush()
+                emit({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"PID:"}}})
+                time.sleep(0.02)
+                emit({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":str(pid)}}})
+                emit({"type":"assistant","message":{"content":[{"type":"text","text":"DUP_IGNORED"}]}})
+                emit({"type":"result","subtype":"success","is_error":False,"result":"PID:"+str(pid)})
+            """)
+            let claudeRt = HarnessRuntime(binaryResolver:{ $0 == .claudeCode ? claudeMock : nil })
+            defer { claudeRt.closeWorkers() }
+            let (cStream, cCancel) = try claudeRt.startClaudeStream(model:"sonnet", system:"s", context:"hi", actions:["answer"], image:nil)
+            var cChunks:[String] = []
+            for try await ch in cStream { cChunks.append(ch) }
+            cCancel()
+            check(cChunks.count == 2 && cChunks[0] == "PID:" && !cChunks.joined().contains("DUP_IGNORED"),"Claude Code streams partial text_delta chunks without duplicating assistant block")
+            let pid1 = cChunks.joined()
+            let pid2 = try await claudeRt.ask(backend:.claudeCode, model:"sonnet", system:"s", context:"2", actions:["answer"], image:nil)
+            let pid3 = try await claudeRt.ask(backend:.claudeCode, model:"sonnet", system:"s", context:"3", actions:["answer"], image:nil)
+            let pid4 = try await claudeRt.ask(backend:.claudeCode, model:"sonnet", system:"s", context:"4", actions:["answer"], image:nil)
+            let pid5 = try await claudeRt.ask(backend:.claudeCode, model:"sonnet", system:"s", context:"5", actions:["answer"], image:nil)
+            check(pid1 == pid2 && pid2 == pid3 && pid3 == pid4 && pid5 != pid4,"Claude Code reuses warm worker for 4 turns then rotates cleanly on turn 5")
+            var sawClaudeRedact = false
+            do {
+                _ = try await claudeRt.ask(backend:.claudeCode, model:"sonnet", system:"s", context:"CLAUDE_ERR", actions:["answer"], image:nil)
+            } catch {
+                sawClaudeRedact = !error.localizedDescription.contains("sk-secret1234567890") && error.localizedDescription.contains("fatal auth")
+            }
+            check(sawClaudeRedact,"Claude Code surfaces redacted stderr diagnostic on unexpected exit")
+            let cCancelTask = Task {
+                try await claudeRt.ask(backend:.claudeCode, model:"sonnet", system:"s", context:"CLAUDE_SLOW", actions:["answer"], image:nil)
+            }
+            try await Task.sleep(nanoseconds:50_000_000)
+            let cCancelStart = DispatchTime.now().uptimeNanoseconds
+            cCancelTask.cancel()
+            var sawClaudeCancel = false
+            do { _ = try await cCancelTask.value } catch is CancellationError { sawClaudeCancel = true }
+            let cCancelMs = Double(DispatchTime.now().uptimeNanoseconds &- cCancelStart) / 1_000_000.0
+            check(sawClaudeCancel && cCancelMs < 200.0,"Claude Code cancellation throws CancellationError promptly")
+
+            // 26g. Codex app-server mock (string tool args, missing inputModalities, immediate request cancel) + legacy fallback
+            let codexMock = try writeMockCLI("mock-codex", body:"""
+            #!/usr/bin/env python3
+            import json, sys
+            args = sys.argv[1:]
+            if args == ["--help"]:
+                print("Commands:\\n  app-server  Run server\\n  exec  Run exec")
+                sys.exit(0)
+            if args == ["app-server", "--help"]:
+                print("  --stdio")
+                sys.exit(0)
+            if args == ["exec", "--help"]:
+                print("  --ephemeral\\n  --ignore-user-config\\n  --output-schema")
+                sys.exit(0)
+            def send(o): sys.stdout.write(json.dumps(o) + "\\n"); sys.stdout.flush()
+            for line in sys.stdin:
+                m = json.loads(line)
+                method = m.get("method"); rid = m.get("id")
+                if method == "initialize":
+                    send({"id":rid,"result":{}})
+                elif method == "account/read":
+                    send({"id":rid,"result":{"account":{"type":"chatgpt"}}})
+                elif method == "model/list":
+                    send({"id":rid,"result":{"data":[{"id":"gpt-syn-model"}]}})
+                elif method == "thread/start":
+                    send({"id":rid,"result":{"thread":{"id":"th-1"}}})
+                elif method == "turn/start":
+                    send({"id":rid,"result":{"turn":{"id":"tr-1"}}})
+                    send({"method":"item/tool/call","id":501,"params":{"threadId":"th-1","turnId":"tr-1","tool":"files","arguments":json.dumps({"op":"list","path":"Desktop"})}})
+                elif rid == 501:
+                    send({"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tr-1","delta":"DONE_SYN"}})
+                    send({"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tr-1","status":"completed"}}})
+                elif method == "test/hang":
+                    pass
+            """)
+            let codexSrv = CodexAppServer(binaryResolver:{ $0 == .codexCLI ? codexMock : nil })
+            defer { codexSrv.reset() }
+            final class CodexCheckBox: @unchecked Sendable {
+                let lock = NSLock()
+                var sawStringTool = false
+                var deltas:[String] = []
+            }
+            let cxBox = CodexCheckBox()
+            let codexRes = try await codexSrv.runTurn(
+                model:"gpt-syn-model",
+                fastTier:true,
+                prompt:"test",
+                image:nil,
+                onDelta:{ d in cxBox.lock.withLock { cxBox.deltas.append(d) } },
+                onToolCall:{ _, _, _ in CodexAppServer.ToolOutcome(success:true, text:"ok", image:nil) },
+                onFilesCall:{ req in
+                    cxBox.lock.withLock { cxBox.sawStringTool = (req.op == "list" && req.path == "Desktop") }
+                    return CodexAppServer.ToolOutcome(success:true, text:"listed", image:nil)
+                }
+            )
+            let (sawStringTool, codexDeltas) = cxBox.lock.withLock { (cxBox.sawStringTool, cxBox.deltas) }
+            check(codexRes.reply == "DONE_SYN" && sawStringTool && !codexDeltas.isEmpty,"Codex app-server handles missing inputModalities, JSON-string tool args, and delta completion")
+            let hangTask = Task { try await codexSrv.request(method:"test/hang", params:[:], timeout:15) }
+            try await Task.sleep(nanoseconds:30_000_000)
+            let hangCancelStart = DispatchTime.now().uptimeNanoseconds
+            hangTask.cancel()
+            var sawCodexCancel = false
+            do { _ = try await hangTask.value } catch is CancellationError { sawCodexCancel = true }
+            let hangCancelMs = Double(DispatchTime.now().uptimeNanoseconds &- hangCancelStart) / 1_000_000.0
+            check(sawCodexCancel && hangCancelMs < 100.0,"CodexAppServer.request cancels immediately instead of stalling 15s")
+
+            let codexLegacyMock = try writeMockCLI("mock-codex-legacy", body:"""
+            #!/usr/bin/env python3
+            import sys
+            if sys.argv[1:] == ["--help"]:
+                print("Commands:\\n  exec  Run exec")
+            sys.exit(0)
+            """)
+            let legacySrv = CodexAppServer(binaryResolver:{ $0 == .codexCLI ? codexLegacyMock : nil })
+            defer { legacySrv.reset() }
+            var sawAppSrvUnavail = false
+            do { _ = try await legacySrv.listVisionModels() } catch is CodexAppServerUnavailableError { sawAppSrvUnavail = true }
+            check(sawAppSrvUnavail,"CodexAppServer throws CodexAppServerUnavailableError when app-server is absent")
+        }
+
+        // 27. Clean-Room Hardware H.264 VideoToolbox Encoder, Annex-B Packetizer & Event-Driven AXFocusCheck
+        do {
+            let sps = Data([0x67, 0x42, 0x00, 0x1E])
+            let pps = Data([0x68, 0xCE, 0x38, 0x80])
+            let idrNAL = Data([0x65, 0x88, 0x84, 0x00, 0x11])
+            var avcc = Data([0x00, 0x00, 0x00, UInt8(idrNAL.count)])
+            avcc.append(idrNAL)
+            let annexB = H264AnnexBPacketizer.avccToAnnexB(data:avcc, nalLengthSize:4, parameterSets:[sps, pps], prependParameterSets:true)
+            let expected = H264AnnexBPacketizer.startCode + sps + H264AnnexBPacketizer.startCode + pps + H264AnnexBPacketizer.startCode + idrNAL
+            check(annexB == expected,"avccToAnnexB converts 4-byte AVCC NALs and prepends SPS/PPS on keyframes")
+            check(H264AnnexBPacketizer.avccToAnnexB(data:avcc, nalLengthSize:0) == nil,"avccToAnnexB rejects invalid nalLengthSize=0")
+            check(H264AnnexBPacketizer.avccToAnnexB(data:Data([0x00, 0x00, 0x00, 0x09, 0x65]), nalLengthSize:4) == nil,"avccToAnnexB rejects truncated NAL length")
+            check(H264AnnexBPacketizer.avccToAnnexB(data:Data([0x00, 0x00, 0x00, 0x00]), nalLengthSize:4) == nil,"avccToAnnexB rejects zero-length NAL")
+            check(H264AnnexBPacketizer.avccToAnnexB(data:Data(), nalLengthSize:4) == nil,"avccToAnnexB rejects empty buffer")
+
+            if ProcessInfo.processInfo.environment["CI"] == nil {
+                let encoder = ScreenVideoEncoder(maxInFlight:4)
+                try encoder.configure(width:320, height:180, fps:15, bitrate:800_000, keyFrameInterval:30)
+                final class EncBox: @unchecked Sendable {
+                    let lock = NSLock()
+                    var samples:[EncodedH264Sample] = []
+                }
+                let eBox = EncBox()
+                var jpegBytes = 0
+                for idx in 0..<5 {
+                    let ctx = CGContext(data:nil, width:320, height:180, bitsPerComponent:8, bytesPerRow:0, space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+                    ctx.setFillColor(red:0.15 + 0.1 * CGFloat(idx), green:0.35, blue:0.75, alpha:1)
+                    ctx.fill(CGRect(x:0, y:0, width:320, height:180))
+                    ctx.setFillColor(red:1, green:0.9, blue:0.1, alpha:1)
+                    ctx.fill(CGRect(x:20 + idx * 40, y:40, width:64, height:64))
+                    let img = ctx.makeImage()!
+                    if let j = WindowReader.jpegData(img, quality:0.60) { jpegBytes += j.count }
+                    _ = encoder.encode(image:img, ptsMs:Int64(idx * 66), forceKeyFrame:idx == 0) { s in
+                        eBox.lock.withLock { eBox.samples.append(s) }
+                    }
+                }
+                encoder.flush()
+                let stats = encoder.currentStats
+                let samples = eBox.lock.withLock { eBox.samples }
+                encoder.invalidate()
+                let hasStartCode = samples.first?.annexB.prefix(4) == H264AnnexBPacketizer.startCode
+                check(stats.framesSubmitted == 5 && stats.framesSubmitted == stats.framesEncoded + stats.framesDroppedBackpressure + stats.encodeErrors,"ScreenVideoEncoder accounting invariant holds across all submitted frames")
+                check(stats.framesEncoded >= 1 && stats.keyFrames >= 1 && hasStartCode && stats.totalBytes > 0,"ScreenVideoEncoder emits valid Annex-B H.264 keyframes and delta frames")
+                print(String(format:"  [VideoToolbox H.264 synthetic 320x180] hw=%d encoded=%d/%d keyframes=%d last=%dµs h264=%dB vs jpeg=%dB", stats.hardwareAccelerated ? 1 : 0, stats.framesEncoded, stats.framesSubmitted, stats.keyFrames, stats.lastEncodeUs, stats.totalBytes, jpegBytes))
+            }
+
+            check(AXFocusCheck.isSecureField(role:"AXSecureTextField", subrole:nil),"AXFocusCheck flags secure role")
+            check(AXFocusCheck.isSecureField(role:"AXTextField", subrole:"AXSecureTextField"),"AXFocusCheck flags secure subrole")
+            check(!AXFocusCheck.isSecureField(role:"AXTextField", subrole:nil),"AXFocusCheck allows ordinary text fields")
+            check(AXFocusCheck.watchedNotifications.contains("AXFocusedUIElementChanged") && AXFocusCheck.watchedNotifications.contains("AXFocusedWindowChanged"),"AXFocusCheck watches focus and window notifications")
+            let obs = AXFocusObserver()
+            obs.stop()
+            obs.stop()
+            check(true,"AXFocusObserver.stop() is idempotent")
+        }
+
+        // 28. Clean-Room RFC 6184 H.264 RTP Packetizer & Runtime-Compiled Metal SDF Ink Overlay
+        do {
+            let smallSPS = Data([0x67, 0x42, 0x00, 0x1E])
+            var largeIDR = Data([0x65])
+            largeIDR.append(contentsOf:(0..<3000).map { UInt8($0 & 0xFF) })
+            let annexBStream = H264AnnexBPacketizer.startCode + smallSPS + H264AnnexBPacketizer.startCode + largeIDR
+            let rtpPackets = H264RTPNALPacketizer.packetize(annexB:annexBStream, maxPayloadBytes:1180)
+            check(rtpPackets.count == 4,"RFC 6184 emits 1 single-NAL SPS + 3 FU-A fragments for 3001-byte IDR")
+            check(!rtpPackets[0].isFragmented && !rtpPackets[0].marker,"Single-NAL non-final packet is unfragmented with marker=false")
+            check(rtpPackets[1].isFragmented && rtpPackets[2].isFragmented && rtpPackets[3].isFragmented && rtpPackets[3].marker,"FU-A fragments carry marker=true on final fragment only")
+            check(rtpPackets.allSatisfy { $0.payload.count <= 1180 },"Every RFC 6184 RTP payload respects MTU cap")
+            let roundTrip = H264RTPNALPacketizer.reassemble(rtpPackets)
+            check(roundTrip == [smallSPS, largeIDR],"RFC 6184 FU-A reassembly restores exact original NAL units")
+
+            let p0 = InkStrokeGeometry.toNDC(normX:0, normY:0)
+            let p1 = InkStrokeGeometry.toNDC(normX:1000, normY:1000)
+            check(abs(p0.x + 1.0) < 0.001 && abs(p0.y - 1.0) < 0.001 && abs(p1.x - 1.0) < 0.001 && abs(p1.y + 1.0) < 0.001,"InkStrokeGeometry.toNDC maps 0..1000 top-left into NDC [-1,1] y-up")
+            let strokeVerts = InkStrokeGeometry.buildStrokeVertices(points:[p0, p1], halfWidthNDC:0.02, color:SIMD4(0.3, 0.8, 1.0, 0.9))
+            check(strokeVerts.count == 6,"buildStrokeVertices emits 6 triangle vertices per non-degenerate segment")
+            check(InkStrokeGeometry.buildStrokeVertices(points:[p0], halfWidthNDC:0.02, color:SIMD4(1,1,1,1)).isEmpty,"buildStrokeVertices rejects single-point stroke")
+            check(InkStrokeGeometry.buildStrokeVertices(points:[p0, p0], halfWidthNDC:0.02, color:SIMD4(1,1,1,1)).isEmpty,"buildStrokeVertices skips zero-length segment")
+
+            if ProcessInfo.processInfo.environment["CI"] == nil && MetalInkSurface.shared.isAvailable {
+                let glowImg = MetalInkSurface.shared.renderGlowImage(size:96)
+                let strokeImg = MetalInkSurface.shared.renderStrokeImage(pointsNorm:[SIMD2(100, 100), SIMD2(900, 800)], width:128, height:128)
+                check(glowImg?.width == 96 && glowImg?.height == 96,"MetalInkSurface compiles MSL at runtime and renders 96x96 GPU SDF glow sprite")
+                check(strokeImg?.width == 128 && strokeImg?.height == 128,"MetalInkSurface renders GPU SDF stroke sprite")
+                print("  [MetalInkSurface] runtime MSL compiled & rendered glow(96x96) + stroke(128x128) on GPU")
+            }
+
+            if ProcessInfo.processInfo.environment["CI"] == nil {
+                final class SyntheticVideoTransport: LiveVideoTransport, @unchecked Sendable {
+                    let lock = NSLock()
+                    var isReady: Bool { true }
+                    var annexBFrames: [EncodedH264Sample] = []
+                    var rtpPayloads: [(Data, UInt32, Bool)] = []
+                    func sendAnnexBFrame(_ sample: EncodedH264Sample) {
+                        lock.withLock { annexBFrames.append(sample) }
+                    }
+                    func sendRTPPayload(_ payload: Data, timestamp90kHz: UInt32, marker: Bool) {
+                        lock.withLock { rtpPayloads.append((payload, timestamp90kHz, marker)) }
+                    }
+                }
+                let transport = SyntheticVideoTransport()
+                LiveScreenFeed.shared.stop()
+                LiveScreenFeed.shared.setPrivacyPaused(false)
+                LiveScreenFeed.shared.attachVideoTransport(transport)
+                defer {
+                    LiveScreenFeed.shared.attachVideoTransport(nil)
+                    LiveScreenFeed.shared.stop()
+                    LiveScreenFeed.shared.setPrivacyPaused(false)
+                }
+                let tCtx = CGContext(data:nil, width:160, height:90, bitsPerComponent:8, bytesPerRow:0, space:CGColorSpaceCreateDeviceRGB(), bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+                tCtx.setFillColor(red:0.2, green:0.6, blue:0.9, alpha:1)
+                tCtx.fill(CGRect(x:0, y:0, width:160, height:90))
+                let tImg1 = tCtx.makeImage()!
+                _ = LiveScreenFeed.shared.ingestExternal(image:tImg1, pid:777, windowID:888, bundleID:"com.example.demo", receivedAtMs:1000)
+                LiveScreenFeed.shared.flushVideoEncoder()
+                let (frames1, pkts1) = transport.lock.withLock { (transport.annexBFrames.count, transport.rtpPayloads.count) }
+                let tsCheck = transport.lock.withLock { transport.rtpPayloads.first?.1 == 90_000 }
+                check(frames1 == 1 && pkts1 >= 1 && tsCheck,"LiveScreenFeed delivers hardware H.264 Annex-B + 90kHz RTP packets to attached LiveVideoTransport")
+                LiveScreenFeed.shared.setPrivacyPaused(true)
+                tCtx.setFillColor(red:0.9, green:0.1, blue:0.1, alpha:1)
+                tCtx.fill(CGRect(x:0, y:0, width:160, height:90))
+                let tImg2 = tCtx.makeImage()!
+                _ = LiveScreenFeed.shared.ingestExternal(image:tImg2, pid:777, windowID:888, bundleID:"com.example.demo", receivedAtMs:1100)
+                LiveScreenFeed.shared.flushVideoEncoder()
+                let framesAfterPause = transport.lock.withLock { transport.annexBFrames.count }
+                check(framesAfterPause == frames1,"Privacy pause immediately halts H.264 encoding and transport emission")
+            }
         }
 
         print("Passed \(count) hands-free checks using simulated speech.")

@@ -7,7 +7,31 @@ enum ContinuousLoopConfig {
     static let defaultKey = "continuousFastLoop"
     static let speechChunksKey = "continuousSpeechChunks"
     static let maxTicksPerGoal = 24
-    static let defaultQuietPeriodMs: Int64 = 85
+    static let defaultQuietPeriodMs: Int64 = 55
+    static let liveFrameMaxEdge: CGFloat = 1024
+    static let liveFrameFPS: Int = 10
+
+    /// Bound conversation history and strip stale images so HTTP/SSE loops never re-upload old frames.
+    static func compactImageHistory(
+        _ history: [ModelConfig.LoopMessage],
+        maxMessages: Int = 12,
+        keepImages: Int = 2
+    ) -> [ModelConfig.LoopMessage] {
+        var bounded = history
+        if bounded.count > maxMessages, let first = bounded.first {
+            bounded = [first] + bounded.suffix(max(1, maxMessages - 3))
+        }
+        var kept = 0
+        for idx in bounded.indices.reversed() where bounded[idx].image != nil {
+            if kept < keepImages {
+                kept += 1
+            } else {
+                let m = bounded[idx]
+                bounded[idx] = ModelConfig.LoopMessage(role: m.role, text: m.text, image: nil)
+            }
+        }
+        return bounded
+    }
 
     static func enabled(defaults: UserDefaults = .standard) -> Bool {
         if defaults.object(forKey: defaultKey) != nil {
@@ -106,7 +130,7 @@ enum ContinuousLoopConfig {
         let pid = app.processIdentifier
         let bid = app.bundleIdentifier
         Task.detached(priority: .utility) {
-            await LiveScreenFeed.shared.start(pid: pid, bundleID: bid, maxEdge: 1560, fps: 12)
+            await LiveScreenFeed.shared.start(pid: pid, bundleID: bid, maxEdge: ContinuousLoopConfig.liveFrameMaxEdge, fps: ContinuousLoopConfig.liveFrameFPS)
         }
     }
 
@@ -456,12 +480,12 @@ enum ContinuousLoopConfig {
                     if self.visionEnabled && self.canShareWindow(curApp), let curWinID {
                         LiveScreenFeed.shared.setPrivacyPaused(false)
                         if !LiveScreenFeed.shared.isStreaming {
-                            await LiveScreenFeed.shared.start(pid: curPID, bundleID: curBID, maxEdge: 1560, fps: 12)
+                            await LiveScreenFeed.shared.start(pid: curPID, bundleID: curBID, maxEdge: ContinuousLoopConfig.liveFrameMaxEdge, fps: ContinuousLoopConfig.liveFrameFPS)
                         }
                         if tick == 0 {
                             frame = LiveScreenFeed.shared.latestFrame(for: curPID, windowID: curWinID, allowSame: true)
                             if frame == nil {
-                                frame = await LiveScreenFeed.shared.awaitSettledFrame(pid: curPID, bundleID: curBID, afterSequence: 0, maxWaitMs: 120, maxEdge: 1560)
+                                frame = await LiveScreenFeed.shared.awaitSettledFrame(pid: curPID, bundleID: curBID, afterSequence: 0, maxWaitMs: 120, maxEdge: ContinuousLoopConfig.liveFrameMaxEdge)
                             }
                         } else {
                             frame = await LiveScreenFeed.shared.awaitSettledFrame(
@@ -469,7 +493,7 @@ enum ContinuousLoopConfig {
                                 bundleID: curBID,
                                 afterSequence: state.lastInjectedSeq,
                                 maxWaitMs: 160,
-                                maxEdge: 1560
+                                maxEdge: ContinuousLoopConfig.liveFrameMaxEdge
                             )
                         }
                         if let frame {
@@ -612,11 +636,7 @@ enum ContinuousLoopConfig {
                         ))
                     }
                     state.history.append(ModelConfig.LoopMessage(role: "user", text: tickText, image: outgoingImage))
-                    // Keep prefix cache bounded cleanly (keep initial task + recent frames).
-                    if state.history.count > 12 {
-                        let first = state.history[0]
-                        state.history = [first] + state.history.suffix(9)
-                    }
+                    state.history = ContinuousLoopConfig.compactImageHistory(state.history)
 
                     var tickFirstInferRecorded = false
                     let tInfer = ProcessInfo.processInfo.systemUptime

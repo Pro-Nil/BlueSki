@@ -65,8 +65,12 @@ struct BlueskiOrbView: View {
     let size: CGFloat
     let state: OrbVisualState
     let trusted: Bool
+    var micLevel: Double = 0
+    var submitPulseID: UUID = UUID()
     @State private var pulse = false
     @State private var spin = false
+    @State private var inkProgress: CGFloat = 0
+    @State private var inkOpacity: Double = 0
 
     private var glowColor: Color {
         switch state {
@@ -80,13 +84,28 @@ struct BlueskiOrbView: View {
 
     var body: some View {
         ZStack {
-            // Subtle breathing sky-ring halo when active (GPU transform only — never mutates layout frame)
+            // Submitted-ink confirmation ripple when a voice or text prompt fires
             Circle()
-                .stroke(glowColor.opacity(pulse ? 0.55 : 0.18), lineWidth: max(1.8, size * 0.045))
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.95), Color(red: 0.36, green: 0.90, blue: 1.0)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: max(2.0, size * 0.055)
+                )
                 .frame(width: size, height: size)
-                .scaleEffect(pulse ? 1.22 : 1.04)
+                .scaleEffect(1.0 + inkProgress * 0.56)
+                .opacity(inkOpacity)
+
+            // Subtle breathing sky-ring halo when active (modulates softly with real mic amplitude while listening)
+            Circle()
+                .stroke(glowColor.opacity(state == .listening ? (0.28 + micLevel * 0.52) : (pulse ? 0.55 : 0.18)), lineWidth: max(1.8, size * 0.045))
+                .frame(width: size, height: size)
+                .scaleEffect(state == .listening ? (1.06 + CGFloat(micLevel) * 0.24) : (pulse ? 1.22 : 1.04))
                 .opacity((state == .listening || state == .thinking || state == .acting) ? 1 : 0)
                 .blur(radius: size * 0.04)
+                .animation(.easeOut(duration: 0.08), value: micLevel)
 
             // Main crystal sky-lens sphere (deep zenith → cerulean → sunlit horizon glow)
             Circle()
@@ -183,6 +202,18 @@ struct BlueskiOrbView: View {
         .scaleEffect(pulse && (state == .listening || state == .acting) ? 1.04 : 1.0)
         .onAppear { syncAnimations(for: state) }
         .onChange(of: state) { _, next in syncAnimations(for: next) }
+        .onChange(of: submitPulseID) { _, _ in
+            var reset = Transaction()
+            reset.disablesAnimations = true
+            withTransaction(reset) {
+                inkProgress = 0
+                inkOpacity = 0.92
+            }
+            withAnimation(.easeOut(duration: 0.44)) {
+                inkProgress = 1.0
+                inkOpacity = 0.0
+            }
+        }
     }
 
     private func syncAnimations(for next: OrbVisualState) {

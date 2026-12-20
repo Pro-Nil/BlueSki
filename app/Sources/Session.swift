@@ -130,6 +130,8 @@ enum VerificationBadge: String, Equatable, Sendable {
     @Published var target = NSWorkspace.shared.frontmostApplication
     @Published var controls:[Control] = []
     @Published var listening = false
+    @Published var micLevel:Double = 0
+    @Published var submitPulseID = UUID()
     @Published var busy = false
     @Published var expanded = false
     @Published var toastVisible = false
@@ -198,6 +200,10 @@ enum VerificationBadge: String, Equatable, Sendable {
     }
     init(source:SpeechSource? = nil, loadSavedProvider:Bool = false) {
         voice = source ?? CompositeVoice()
+        voice.onLevel = { [weak self] level in
+            guard let self else {return}
+            self.micLevel = AudioLevelNormalizer.smoothed(current:self.micLevel, target:level)
+        }
         if loadSavedProvider {
             SpeechHesitationGate.shared.registerOnsetHook {
                 LiveScreenFeed.shared.captureSpeechOnset()
@@ -620,8 +626,33 @@ enum VerificationBadge: String, Equatable, Sendable {
             startLiveTask(value, source:source)
             return
         }
+        if let triggerIntent = SoundTriggerParser.parse(value) {
+            switch triggerIntent {
+            case .add(let soundID, let actionPrompt):
+                let rule = SoundTriggerStore.shared.add(soundIdentifier:soundID, actionPrompt:actionPrompt)
+                SoundTriggerStore.shared.enabled = true
+                SoundTriggerMonitor.shared.attach(session:self)
+                SoundTriggerMonitor.shared.start()
+                let label = SoundTriggerCatalog.displayName(for:rule.soundIdentifier)
+                status = "Added sound trigger: \(label) → \(rule.actionPrompt.prefix(64))"
+                if !expanded { flashToast(duration:3.5) }
+                return
+            case .disable:
+                SoundTriggerStore.shared.enabled = false
+                SoundTriggerMonitor.shared.stop()
+                status = "Sound triggers turned off."
+                return
+            case .clear:
+                SoundTriggerStore.shared.clearAll()
+                SoundTriggerStore.shared.enabled = false
+                SoundTriggerMonitor.shared.stop()
+                status = "Cleared all sound triggers."
+                return
+            }
+        }
         pointer = consumeEffectivePointer()
         actionStartTime = ProcessInfo.processInfo.systemUptime
+        submitPulseID = UUID()
         lastSubmitted = value
         ActionJournal.shared.beginTask(command:value, priorBundleID:target?.bundleIdentifier, priorAppName:name)
         // Check explicit user-authored Saved Routines BEFORE any LLM call (runtime params are never persisted or sent to providers).
@@ -1636,26 +1667,26 @@ enum VerificationBadge: String, Equatable, Sendable {
         case let .annotateBox(x, y, w, h, text):
             guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
             if autoExecute {expanded = false; toastVisible = true}
-            marks.drawBox(normX:x, normY:y, normW:w, normH:h, text:text, in:bounds)
+            marks.drawBox(normX:x, normY:y, normW:w, normH:h, text:text, in:bounds, autoClearAfter:6.0)
             status = "Highlighted region." + elapsedTag()
             return true
         case let .annotateCircle(x, y, r, text):
             guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
             if autoExecute {expanded = false; toastVisible = true}
-            marks.drawCircle(normX:x, normY:y, normR:r, text:text, in:bounds)
+            marks.drawCircle(normX:x, normY:y, normR:r, text:text, in:bounds, autoClearAfter:6.0)
             if let pt = NormalizedPoint(x:x, y:y) {companion.fly(to:pt.screenPoint(in:bounds), mood:.hovering, label:text ?? "Look here", autoHideAfter:2.6)}
             status = "Circled target." + elapsedTag()
             return true
         case let .annotateLine(x1, y1, x2, y2, text):
             guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
             if autoExecute {expanded = false; toastVisible = true}
-            marks.drawLine(x1:x1, y1:y1, x2:x2, y2:y2, text:text, in:bounds)
+            marks.drawLine(x1:x1, y1:y1, x2:x2, y2:y2, text:text, in:bounds, autoClearAfter:6.0)
             status = "Drew arrow annotation." + elapsedTag()
             return true
         case let .annotateLabel(x, y, text):
             guard let bounds = frameOf(window) else {status = InputFailure.changed.localizedDescription; return false}
             if autoExecute {expanded = false; toastVisible = true}
-            marks.drawLabel(normX:x, normY:y, text:text, in:bounds)
+            marks.drawLabel(normX:x, normY:y, text:text, in:bounds, autoClearAfter:6.0)
             status = "Added label “\(text)”." + elapsedTag()
             return true
         case .siteSearch(let query,let host):
@@ -1739,6 +1770,7 @@ enum VerificationBadge: String, Equatable, Sendable {
                 let point = PageInteraction.scrollPoint(window:bounds,pointer:origin,browser:browser,
                     webBounds:webBounds)
                 try await targetInput.scrollSmooth(totalPixelsY:amount, steps:smoothSteps, at:point, browser:browser)
+                companion.fly(to:point, mood:.working, label:amount >= 0 ? "↓ Scroll" : "↑ Scroll", autoHideAfter:0.65)
                 let now = ProcessInfo.processInfo.systemUptime
                 lastScroll = (amount >= 0 ? 1 : -1, abs(amount), now)
                 lastLiveScrollDirection = amount >= 0 ? .down : .up

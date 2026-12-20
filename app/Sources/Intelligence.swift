@@ -272,7 +272,7 @@ enum WindowReader {
         guard let w = win, !excluded(w.owningApplication?.bundleIdentifier) else {throw ScreenIssue.window}
         let config = SCStreamConfiguration()
         let ratio = min(1.5,maxEdge/max(w.frame.width,w.frame.height))
-        config.width = max(64, Int(w.frame.width*ratio));config.height = max(64, Int(w.frame.height*ratio))
+        config.width = max(64, Int((w.frame.width*ratio).rounded()));config.height = max(64, Int((w.frame.height*ratio).rounded()))
         config.showsCursor = false;config.ignoreShadowsSingleWindow = true
         try Task.checkCancellation()
         let image = try await SCScreenshotManager.captureImage(contentFilter:SCContentFilter(desktopIndependentWindow:w),configuration:config)

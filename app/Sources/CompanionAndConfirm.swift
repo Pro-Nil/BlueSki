@@ -107,13 +107,152 @@ enum CompanionMood: String, Equatable {
     private var badgeField: NSTextField?
     private var orbLayer: CALayer?
     private var ringLayer: CALayer?
+    private var cursorLayer: CAShapeLayer?
+    private var rippleLayer: CAShapeLayer?
     private var trailPanels: [NSPanel] = []
     private var hideTask: Task<Void, Never>?
+    private var lastBadgeOnLeft = false
     private(set) var lastPoint: CGPoint?
     private(set) var mood: CompanionMood = .idle
 
+    /// Dedicated vector AI pointer chevron (CUACursor-style) so users see exact target coordinates
+    /// clearly on both light and dark surfaces without hijacking the real mouse cursor.
+    private static func makeCursorPath() -> CGPath {
+        let p = CGMutablePath()
+        // Tip anchored near (0, 0) in layer-local top-left space (flipped via geometryFlipped = true).
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addLine(to: CGPoint(x: 0, y: 16))
+        p.addLine(to: CGPoint(x: 4.5, y: 12.2))
+        p.addLine(to: CGPoint(x: 7.4, y: 18.2))
+        p.addLine(to: CGPoint(x: 9.8, y: 17.0))
+        p.addLine(to: CGPoint(x: 6.9, y: 11.1))
+        p.addLine(to: CGPoint(x: 12.4, y: 11.1))
+        p.closeSubpath()
+        return p
+    }
+
     private var canPresentUI: Bool {
         Self.enabled && NSApp != nil && NSApp.delegate != nil && NSScreen.screens.first != nil
+    }
+
+    static let anchorOffset = CGPoint(x: 18, y: 20)
+    static let panelHeight: CGFloat = 40
+    static let cursorSize = CGSize(width: 14, height: 20)
+
+    struct Layout: Equatable {
+        let frame: NSRect          // AppKit global coordinates (`y = screenTop - cgY`)
+        let anchorInPanel: CGPoint // Panel-local AppKit point where cursor tip (0,0) lands
+        let badgeFrame: NSRect     // Panel-local AppKit frame for the optional label pill
+        let badgeOnLeft: Bool
+    }
+
+    /// Pure geometry layout keeping the vector AI cursor tip `(0, 0)` locked EXACTLY on `cgPoint`
+    /// across primary and secondary displays (above, below, left, right), flipping the badge to the
+    /// left near a display's right edge so it stays readable without shifting the hotspot.
+    static func layout(
+        for cgPoint: CGPoint,
+        badgeWidth: CGFloat,
+        screenTop: CGFloat,
+        displayBoundsTopLeft: CGRect? = nil
+    ) -> Layout {
+        let orbD: CGFloat = 28
+        let rightPad: CGFloat = 12
+        let gap: CGFloat = 12
+        let hasBadge = badgeWidth > 0
+
+        let defaultAnchorX: CGFloat = anchorOffset.x // 18
+        let defaultTotalW = max(orbD + 12, defaultAnchorX + gap + (hasBadge ? badgeWidth + rightPad : 22))
+        var badgeOnLeft = false
+
+        if hasBadge, let display = displayBoundsTopLeft, !display.isEmpty {
+            let rightEdge = cgPoint.x - defaultAnchorX + defaultTotalW
+            let leftSpaceTotalW = max(orbD + 12, badgeWidth + gap + rightPad + 22)
+            let leftMinX = cgPoint.x - (leftSpaceTotalW - 22)
+            if rightEdge > display.maxX - 4 && leftMinX >= display.minX + 4 {
+                badgeOnLeft = true
+            }
+        }
+
+        let badgeH: CGFloat = 22
+        let edgeMargin: CGFloat = 4
+        let badgeTopRelCG: CGFloat
+        if hasBadge {
+            let desiredTopCG = cgPoint.y - badgeH / 2
+            let clampedTopCG: CGFloat
+            if let display = displayBoundsTopLeft, !display.isEmpty {
+                let minTop = display.minY + edgeMargin
+                let maxTop = display.maxY - edgeMargin - badgeH
+                if minTop <= maxTop {
+                    clampedTopCG = min(max(minTop, desiredTopCG), maxTop)
+                } else {
+                    clampedTopCG = display.minY
+                }
+            } else {
+                clampedTopCG = desiredTopCG
+            }
+            badgeTopRelCG = clampedTopCG - cgPoint.y
+        } else {
+            badgeTopRelCG = -badgeH / 2
+        }
+
+        let relTopCG = hasBadge ? min(-anchorOffset.y, badgeTopRelCG) : -anchorOffset.y
+        let relBotCG = hasBadge ? max(anchorOffset.y, badgeTopRelCG + badgeH) : anchorOffset.y
+        let totalH = relBotCG - relTopCG
+        let anchorY = relBotCG
+
+        let totalW: CGFloat
+        let anchorX: CGFloat
+        let badgeFrame: NSRect
+        if hasBadge {
+            let badgeMinY = relBotCG - (badgeTopRelCG + badgeH)
+            if badgeOnLeft {
+                let leftMargin: CGFloat = 6
+                let orbClearance: CGFloat = 22
+                let rightTail: CGFloat = 22
+                anchorX = leftMargin + badgeWidth + orbClearance
+                totalW = anchorX + rightTail
+                badgeFrame = NSRect(x: leftMargin, y: badgeMinY, width: badgeWidth, height: badgeH)
+            } else {
+                anchorX = defaultAnchorX
+                let badgeX = anchorX + 20
+                totalW = max(orbD + 12, badgeX + badgeWidth + 6)
+                badgeFrame = NSRect(x: badgeX, y: badgeMinY, width: badgeWidth, height: badgeH)
+            }
+        } else {
+            anchorX = defaultAnchorX
+            totalW = max(orbD + 12, 40)
+            badgeFrame = .zero
+        }
+
+        let anchor = CGPoint(x: anchorX, y: anchorY)
+        let frame = NSRect(
+            x: cgPoint.x - anchor.x,
+            y: screenTop - (cgPoint.y + relBotCG),
+            width: totalW,
+            height: totalH
+        )
+        return Layout(frame: frame, anchorInPanel: anchor, badgeFrame: badgeFrame, badgeOnLeft: badgeOnLeft)
+    }
+
+    /// Backwards-compatible wrapper for callers without display-edge bounds.
+    static func panelFrame(for cgPoint: CGPoint, badgeWidth: CGFloat, screenTop: CGFloat) -> NSRect {
+        layout(for: cgPoint, badgeWidth: badgeWidth, screenTop: screenTop, displayBoundsTopLeft: nil).frame
+    }
+
+    private func positionSublayers(anchor: CGPoint) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ringLayer?.frame = CGRect(x: anchor.x - 17, y: anchor.y - 17, width: 34, height: 34)
+        rippleLayer?.frame = CGRect(x: anchor.x - 17, y: anchor.y - 17, width: 34, height: 34)
+        orbLayer?.frame = CGRect(x: anchor.x - 14, y: anchor.y - 14, width: 28, height: 28)
+        // With `isGeometryFlipped = true`, path tip (0, 0) sits at `(frame.minX, frame.maxY) = anchor`.
+        cursorLayer?.frame = CGRect(
+            x: anchor.x,
+            y: anchor.y - Self.cursorSize.height,
+            width: Self.cursorSize.width,
+            height: Self.cursorSize.height
+        )
+        CATransaction.commit()
     }
 
     /// Smoothly glide the flying companion to a top-left CG screen point with a subtle motion trail and optional short label.
@@ -133,16 +272,22 @@ enum CompanionMood: String, Equatable {
         let badgeText = trimmed.isEmpty ? "" : String(trimmed.prefix(34))
         let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         let textW = badgeText.isEmpty ? 0 : ceil((badgeText as NSString).size(withAttributes: [.font: font]).width) + 18
-        let orbD: CGFloat = 28
-        let totalW = max(orbD + 8, orbD + (textW > 0 ? textW + 8 : 8))
-        let totalH: CGFloat = 34
-        let appKitY = top - cgPoint.y - totalH / 2
-        let frame = NSRect(x: cgPoint.x - orbD / 2 - 4, y: appKitY, width: totalW, height: totalH)
+        let displayBounds = InputTarget.screenFramesTopLeft().map(\.frame).first(where: { $0.contains(cgPoint) })
+        let computed = Self.layout(for: cgPoint, badgeWidth: textW, screenTop: top, displayBoundsTopLeft: displayBounds)
+        let frame = computed.frame
 
         let p = ensurePanel(frame: frame)
-        orbLayer?.backgroundColor = mood.tint.withAlphaComponent(0.24).cgColor
+        positionSublayers(anchor: computed.anchorInPanel)
+        orbLayer?.backgroundColor = mood.tint.withAlphaComponent(0.20).cgColor
         orbLayer?.borderColor = mood.tint.cgColor
         ringLayer?.borderColor = mood.tint.withAlphaComponent(0.55).cgColor
+        cursorLayer?.strokeColor = NSColor(white: 0.08, alpha: 0.90).cgColor
+        cursorLayer?.fillColor = mood == .hovering
+            ? NSColor(red: 1.0, green: 0.93, blue: 0.72, alpha: 0.98).cgColor
+            : NSColor.white.cgColor
+        if mood == .working || mood == .done {
+            triggerRipple(tint: mood.tint)
+        }
 
         if let bf = badgeField {
             if badgeText.isEmpty {
@@ -150,12 +295,14 @@ enum CompanionMood: String, Equatable {
             } else {
                 bf.stringValue = badgeText
                 bf.isHidden = false
-                bf.frame = NSRect(x: orbD + 10, y: 6, width: textW, height: 22)
+                bf.frame = computed.badgeFrame
                 bf.layer?.borderColor = mood.tint.withAlphaComponent(0.75).cgColor
             }
         }
 
-        if p.isVisible {
+        let canAnimate = p.isVisible && p.frame.size == frame.size && lastBadgeOnLeft == computed.badgeOnLeft
+        lastBadgeOnLeft = computed.badgeOnLeft
+        if canAnimate {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -204,27 +351,48 @@ enum CompanionMood: String, Equatable {
         root.autoresizingMask = [.width, .height]
 
         let outer = CALayer()
-        outer.frame = CGRect(x: 1, y: 0, width: 34, height: 34)
+        outer.frame = CGRect(x: 1, y: 3, width: 34, height: 34)
         outer.cornerRadius = 17
         outer.borderWidth = 1.5
         root.layer?.addSublayer(outer)
         ringLayer = outer
 
+        let ripple = CAShapeLayer()
+        ripple.frame = CGRect(x: 1, y: 3, width: 34, height: 34)
+        ripple.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 34, height: 34), transform: nil)
+        ripple.fillColor = NSColor.clear.cgColor
+        ripple.strokeColor = CompanionMood.working.tint.cgColor
+        ripple.lineWidth = 2.0
+        ripple.opacity = 0
+        root.layer?.addSublayer(ripple)
+        rippleLayer = ripple
+
         let orb = CALayer()
-        orb.frame = CGRect(x: 4, y: 3, width: 28, height: 28)
+        orb.frame = CGRect(x: 4, y: 6, width: 28, height: 28)
         orb.cornerRadius = 14
-        orb.borderWidth = 2.2
+        orb.borderWidth = 2.0
         orb.shadowColor = NSColor.black.cgColor
         orb.shadowOpacity = 0.35
         orb.shadowRadius = 6
         root.layer?.addSublayer(orb)
         orbLayer = orb
 
-        let dot = CALayer()
-        dot.frame = CGRect(x: 10, y: 10, width: 8, height: 8)
-        dot.cornerRadius = 4
-        dot.backgroundColor = NSColor.white.cgColor
-        orb.addSublayer(dot)
+        let cursor = CAShapeLayer()
+        // In AppKit bottom-left coordinates with `isGeometryFlipped = true`,
+        // tip (0, 0) inside cursor sits at (frame.minX, frame.maxY) = (18, 20) = `anchorOffset`!
+        cursor.frame = CGRect(x: Self.anchorOffset.x, y: Self.anchorOffset.y - 20, width: 14, height: 20)
+        cursor.isGeometryFlipped = true
+        cursor.path = Self.makeCursorPath()
+        cursor.fillColor = NSColor.white.cgColor
+        cursor.strokeColor = NSColor(white: 0.08, alpha: 0.90).cgColor
+        cursor.lineWidth = 1.15
+        cursor.lineJoin = .round
+        cursor.shadowColor = NSColor.black.cgColor
+        cursor.shadowOpacity = 0.45
+        cursor.shadowRadius = 3
+        cursor.shadowOffset = CGSize(width: 0, height: -1)
+        root.layer?.addSublayer(cursor)
+        cursorLayer = cursor
 
         let badge = NSTextField(labelWithString: "")
         badge.alignment = .center
@@ -241,6 +409,24 @@ enum CompanionMood: String, Equatable {
         p.contentView = root
         panel = p
         return p
+    }
+
+    private func triggerRipple(tint: NSColor) {
+        guard let ripple = rippleLayer else { return }
+        ripple.removeAllAnimations()
+        ripple.strokeColor = tint.withAlphaComponent(0.95).cgColor
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 0.85
+        scale.toValue = 1.72
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.92
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = 0.38
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.isRemovedOnCompletion = true
+        ripple.add(group, forKey: "clickRipple")
     }
 
     private func spawnTrail(from a: CGPoint, to b: CGPoint, tint: NSColor, screenTop: CGFloat) {

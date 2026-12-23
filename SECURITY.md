@@ -4,7 +4,7 @@ Blueski controls macOS apps using Accessibility, Screen Recording, Microphone, a
 
 ## Reporting a Vulnerability
 
-Please report security issues privately using GitHub Security Advisories instead of opening a public issue. Never include API keys, private recordings, personal screenshots, or local transcripts in public issues.
+Please report security issues privately using [GitHub Security Advisories](https://github.com/gvbytes/BlueSki/security/advisories/new) instead of opening a public issue. We aim to acknowledge reports within 72 hours and coordinate fixes prior to disclosure. Never include API keys, private recordings, personal screenshots, or local transcripts in public issues.
 
 ## Core Safeguards
 

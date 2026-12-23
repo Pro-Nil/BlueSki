@@ -8,9 +8,9 @@ chmod 700 "$STT_DIR"
 
 UV_BIN="$(command -v uv 2>/dev/null || echo "$HOME/.local/bin/uv")"
 if [ ! -x "$UV_BIN" ]; then
-    echo "Installing uv..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    UV_BIN="$HOME/.local/bin/uv"
+    echo "Error: uv is required for Local Whisper setup." >&2
+    echo "Install it via Homebrew (brew install uv) or https://docs.astral.sh/uv/getting-started/installation/ and re-run." >&2
+    exit 1
 fi
 
 PY_BIN=""

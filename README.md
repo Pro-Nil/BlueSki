@@ -19,11 +19,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-https://github.com/user-attachments/assets/0318ba4d-36f7-41bf-babf-d20fce9fe98a
-
-<p align="center">
-  <sub>BlueSki — 20 windows. One voice.</sub>
-</p>
+<video src="https://github.com/user-attachments/assets/0318ba4d-36f7-41bf-babf-d20fce9fe98a" controls></video>
 
 ---
 

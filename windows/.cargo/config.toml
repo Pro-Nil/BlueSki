@@ -1,0 +1,8 @@
+# Cargo reads this only when it runs inside this folder, so build.ps1 changes to it first.
+[env]
+# The speech engine's build drops the compiler's own optimisation in release mode, which makes it 16 times slower.
+CMAKE_C_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
+# The same instructions on every build machine, rather than whatever that machine happens to have.
+GGML_NATIVE = "OFF"
+GGML_AVX2 = "ON"

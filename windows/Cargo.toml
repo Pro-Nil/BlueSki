@@ -1,0 +1,61 @@
+[package]
+name = "blueski"
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+description = "Blueski for Windows"
+
+[lib]
+name = "blueski"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blueski"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "custom-protocol", "image-png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "fs"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+url = "2"
+sha2 = "0.10"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+ed25519-dalek = "2"
+whisper-rs = { version = "0.16", optional = true }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_Xps",
+  "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials",
+  "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Console", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_DataExchange",
+  "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_WindowsProgramming",
+  "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_Media_MediaFoundation",
+  "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Media_SpeechRecognition", "Storage_Streams",
+]
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+
+[features]
+default = ["whisper"]
+whisper = ["dep:whisper-rs"]
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# Speech and image work is unusably slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 2

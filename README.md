@@ -19,13 +19,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-<p align="center">
-  <img src="assets/demo.gif" width="640" alt="Blueski opening Chrome from the desktop, opening 2048, playing moves by voice, and starting a new game">
-</p>
-
-<p align="center">
-  <sub>Opening Chrome from the desktop, loading 2048, playing moves by voice, and clicking New Game. Sped up 1.5x.</sub>
-</p>
+https://github.com/user-attachments/assets/5e3638f7-4983-4d76-8018-960926fdd03b
 
 ---
 

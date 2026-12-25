@@ -2,6 +2,8 @@
 
 Blueski has two independent connections. An MCP host uses its own model to call Blueski desktop tools. Blueski's voice and text panel uses its selected model to plan its own actions. Changing one connection does not change the other.
 
+These instructions use the Mac app's paths. For Windows, see [Register on Windows](#register-on-windows).
+
 ## Use from a harness
 
 Open the Mac app and start a fresh session in your agent. Open **Settings → Privacy** (sliders button in the header) and ensure **Allow agent requests via MCP** is enabled. Start with the following prompt in the agent:
@@ -57,6 +59,18 @@ agy mcp remove blueski
 codex mcp remove blueski
 ```
 
+### Register on Windows
+
+Open Blueski and turn on **Settings → Automation → Allow requests over MCP**. The server is `blueski-mcp.exe`, beside `blueski.exe`. If you installed with `build.ps1 -Install`, register it like this in PowerShell:
+
+```powershell
+$bridge = "$env:LOCALAPPDATA\Programs\Blueski\blueski-mcp.exe"
+claude mcp add --scope user --transport stdio blueski -- $bridge
+codex mcp add blueski -- $bridge
+```
+
+The same page in Settings shows a ready-made entry for clients that use a JSON file, such as Claude Desktop. The commands to remove it are the same as above.
+
 ## Model selection
 
 Click the sliders icon in the header and choose the **Brain** tab. Blueski remembers your last selected provider and model across launches (with optional API keys stored only in macOS Keychain — never in plaintext configs, MCP files, or source files). Stop voice mode before switching providers. Changing providers clears the prior conversation.
@@ -77,7 +91,7 @@ Direct Tier-0 commands, Saved Routines, and verified Reflexes execute locally re
 
 ## Engineering notes
 
-Swift handles the macOS floating orb/drawer, Accessibility, ScreenCaptureKit/Vision, speech, camera, and AI providers. The Rust executable (`engine/src/main.rs`) handles stdio JSON-RPC, tool schemas, input validation (including Unicode Bidi filtering), and Unix domain socket transport (`~/Library/Application Support/Blueski/agent.sock`). The Mac app verifies peer UID ownership, enforces Private Session / Guide mode / `SafetyGuard` / secure-field checks, and prompts for per-call approval.
+Swift handles the macOS floating orb/drawer, Accessibility, ScreenCaptureKit/Vision, speech, camera, and AI providers. The Rust executable (`engine/src/main.rs`) handles stdio JSON-RPC, tool schemas, input validation (including Unicode Bidi filtering), and Unix domain socket transport (`~/Library/Application Support/Blueski/agent.sock`). The Mac app verifies peer UID ownership, enforces Private Session / Guide mode / `SafetyGuard` / secure-field checks, and prompts for per-call approval. On Windows the app in `windows/` does the same job in Rust, and the server connects over a named pipe restricted to the signed-in user.
 
 Build with a recent Rust stable toolchain and Xcode / Swift Command Line Tools (macOS 15+ SDK; Apple Intelligence compiles automatically on macOS 26+ SDKs and Apple Vision image attachments on macOS 27+ SDKs). `./scripts/build.sh` automatically creates a stable local signing identity (`scripts/local-identity.sh`) in an isolated keychain so macOS keeps your Accessibility and Screen Recording grants across rebuilds. If an old Accessibility grant stops matching, remove only the old Blueski entry and re-enable the installed app. Never reset all macOS privacy permissions.
 

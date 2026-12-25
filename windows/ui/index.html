@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blueski</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="root">
+  <button id="orb" class="orb" aria-label="Open Blueski" title="Click to open · hold Alt+Space to talk">
+    <span class="ring" aria-hidden="true"></span>
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <defs>
+        <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#3f6fb4"/><stop offset=".38" stop-color="#0b5fd6"/>
+          <stop offset=".72" stop-color="#1b9bf0"/><stop offset="1" stop-color="#6fe0ff"/>
+        </linearGradient>
+        <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#fff" stop-opacity=".62"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="wing" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#d9efff"/></linearGradient>
+      </defs>
+      <circle cx="50" cy="50" r="47" fill="url(#body)" stroke="#a9d8ff" stroke-width="2.4"/>
+      <ellipse cx="50" cy="24" rx="33" ry="17" fill="url(#shine)"/>
+      <path class="spark" fill="#fff" d="M50 21c1.4 7 3.6 9.300 10.600 10.700C53.600 33.100 51.400 35.400 50 42.400c-1.400-7-3.600-9.300-10.600-10.700C46.400 30.300 48.600 28 50 21z"/>
+      <path class="wings" fill="url(#wing)" d="M23 43c10 .8 18.500 4.200 27 11 8.500-6.800 17-10.200 27-11-4.600 14.200-14.200 23-27 25.600C37.200 66 27.600 57.200 23 43z"/>
+    </svg>
+  </button>
+
+  <div id="pill" class="pill" hidden>
+    <span id="bars" class="bars" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></span>
+    <span id="pill-text" role="status" aria-live="polite"></span>
+    <button id="pill-resume" class="mini go" aria-label="Continue the paused task" title="Continue" hidden><svg><use href="#i-play"/></svg></button>
+    <button id="pill-drop" class="mini" aria-label="Discard the paused task" title="Discard" hidden><svg><use href="#i-x"/></svg></button>
+    <button id="pill-stop" class="mini" aria-label="Stop" title="Stop (Esc twice)" hidden><svg><use href="#i-stop"/></svg></button>
+  </div>
+
+  <section id="camera" class="panel camera" aria-label="Camera" hidden>
+    <div id="cam-frame" class="frame">
+      <video id="cam-video" muted playsinline></video>
+      <div id="cam-badges"></div>
+      <span class="live-tag"><i></i><span id="cam-tag">Live camera</span></span>
+    </div>
+    <p id="cam-list" class="cam-list" role="status" hidden></p>
+    <p id="cam-text"></p>
+    <p id="cam-count" class="note-line" hidden></p>
+    <div class="row">
+      <button id="cam-close" class="btn">Close</button>
+      <button id="cam-save" class="btn" hidden>Save photo</button>
+      <button id="cam-read" class="btn primary" hidden>Read and do it</button>
+      <button id="cam-snap" class="btn primary" hidden>Take it now</button>
+      <button id="cam-allow" class="btn primary" hidden>Share pictures</button>
+    </div>
+  </section>
+
+  <section id="approval" class="panel approval" role="alertdialog" aria-labelledby="ap-title" hidden>
+    <p id="ap-kind" class="eyebrow"></p>
+    <h2 id="ap-title"></h2>
+    <img id="ap-image" alt="The spot that would be clicked" hidden>
+    <p id="ap-detail"></p>
+    <div class="row">
+      <button id="ap-no" class="btn">Don’t allow</button>
+      <span id="ap-time" class="time" aria-hidden="true"></span>
+      <button id="ap-yes" class="btn primary" title="Ctrl+Enter">Allow once</button>
+    </div>
+    <p id="ap-voice" class="note-line" hidden>Or say “confirm” or “cancel”.</p>
+  </section>
+
+  <section id="drawer" class="panel" aria-label="Blueski" hidden>
+    <header id="grip">
+      <span class="chip app"><i id="app-dot"></i><span id="app-name">No window yet</span></span>
+      <span id="badge" class="badge" hidden></span>
+      <span class="space"></span>
+      <button id="b-settings" class="round" aria-label="Settings" title="Settings"><svg><use href="#i-sliders"/></svg></button>
+      <button id="b-help" class="round" aria-label="What you can say" title="What you can say"><svg><use href="#i-help"/></svg></button>
+      <button id="b-close" class="round" aria-label="Close" title="Close (Esc)"><svg><use href="#i-up"/></svg></button>
+    </header>
+
+    <div id="view-main">
+      <form id="ask" class="ask">
+        <input id="text" type="text" placeholder="Ask Blueski anything…" autocomplete="off" spellcheck="false" maxlength="4000" aria-label="Ask Blueski anything">
+        <button id="b-send" class="send" type="submit" aria-label="Run" title="Run" hidden><svg><use href="#i-up-arrow"/></svg></button>
+        <button id="b-mic" class="send" type="button" aria-label="Talk" title="Talk"><svg><use href="#i-mic"/></svg></button>
+      </form>
+      <p id="status" class="status" role="status"></p>
+      <div id="answer-box" class="answer-box" hidden>
+        <div id="answer" class="answer" tabindex="0"></div>
+        <button id="b-copy" class="btn small">Copy</button>
+      </div>
+      <div id="paused" class="paused" hidden>
+        <button id="b-resume" class="btn small primary">Continue task</button>
+        <button id="b-drop" class="btn small">Discard</button>
+      </div>
+      <div id="controls" class="controls" hidden>
+        <div id="control-list"></div>
+        <button id="b-labels" class="btn small">Clear labels</button>
+      </div>
+      <div id="talk" class="talk" hidden>
+        <p id="live-heard" class="heard"></p>
+        <p id="live-said"></p>
+      </div>
+      <div id="chips" class="chips">
+        <button class="chip" data-say="take a screenshot"><svg><use href="#i-shot"/></svg>Screenshot</button>
+        <button class="chip" data-say="open camera"><svg><use href="#i-cam"/></svg>Camera</button>
+        <button class="chip" data-say="show controls"><svg><use href="#i-hash"/></svg>Controls</button>
+        <button id="b-sum" class="chip"><svg><use href="#i-spark"/></svg><span>Summarize</span></button>
+        <button id="b-live" class="chip"><svg><use href="#i-wave"/></svg><span>Live</span></button>
+      </div>
+      <footer>
+        <button id="b-brain" class="flat accent" title="Choose an AI brain"><svg><use href="#i-spark"/></svg><span id="brain-name"></span></button>
+        <span class="space"></span>
+        <button id="b-mode" class="flat accent" title="Change how Blueski acts"><svg><use href="#i-cursor"/></svg><span id="mode-name"></span></button>
+        <button id="b-safe" class="flat"><svg><use href="#i-bolt"/></svg><span id="safe-name"></span></button>
+        <button id="b-free" class="flat icon" aria-label="Unleash"><svg><use href="#i-flame"/></svg></button>
+        <button id="b-vision" class="flat"><svg><use href="#i-eye"/></svg><span id="vision-name">Vision</span></button>
+        <button id="b-private" class="flat icon" aria-label="Private Session"><svg><use href="#i-lock"/></svg></button>
+        <button id="b-speak" class="flat icon" aria-label="Read answers aloud"><svg><use href="#i-sound"/></svg></button>
+        <button id="b-quit" class="flat" title="Quit Blueski">Quit</button>
+      </footer>
+    </div>
+
+    <div id="view-help" class="help" hidden>
+      <h2>What you can say</h2>
+      <dl>
+        <dt>Try these</dt><dd id="examples" class="examples"></dd>
+        <dt>Open things</dt><dd>“Open Notepad” · “Go to GitHub in Edge” · “Search YouTube for lofi”</dd>
+        <dt>Move around</dt><dd>“Scroll down” · “Next tab” · “Snap left” · “Go back”</dd>
+        <dt>Click by number</dt><dd>“Show controls”, then “7”</dd>
+        <dt>Type and press</dt><dd>“Type hello and press enter” · “Press ctrl+s”</dd>
+        <dt>Ask or hand over a task</dt><dd>“What’s the total here?” · “Reply that I’ll be late”</dd>
+        <dt>Files and pictures</dt><dd>“Take a screenshot and copy it to Downloads” · “Create a folder called Trips”</dd>
+        <dt>Watch and count</dt><dd>“Open camera and count my push-ups” · “Whenever I clap, pause the music”</dd>
+        <dt>Change your mind</dt><dd>“Wait” · “Actually, make it blue” · “Continue”</dd>
+        <dt>Undo or stop</dt><dd>“Rewind that” · “Stop” · Esc twice</dd>
+      </dl>
+      <p class="hint">Hold <kbd class="hotkey"></kbd> to talk, or tap it to open this. Moving the mouse during a task pauses it.</p>
+    </div>
+
+    <div id="view-setup" class="setup" hidden></div>
+
+    <div id="view-settings" class="settings" hidden>
+      <div class="tabs" role="tablist">
+        <button role="tab" data-tab="brain" aria-selected="true"><svg><use href="#i-spark"/></svg>Brain</button>
+        <button role="tab" data-tab="voice"><svg><use href="#i-wave"/></svg>Voice</button>
+        <button role="tab" data-tab="automation"><svg><use href="#i-cursor"/></svg>Automation</button>
+        <button role="tab" data-tab="privacy"><svg><use href="#i-lock"/></svg>Privacy</button>
+      </div>
+      <div id="tab-body" class="tab-body"></div>
+      <div class="row">
+        <button id="s-cancel" class="btn">Cancel</button>
+        <span id="s-note" class="note" role="alert"></span>
+        <button id="s-save" class="btn primary">Save</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 6h9m5 0h4M3 12h3m5 0h10M3 18h11m5 0h2"/><circle cx="14.500" cy="6" r="2.300"/><circle cx="8.500" cy="12" r="2.300"/><circle cx="16.500" cy="18" r="2.300"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><path d="M8.500 9a3.500 3.500 0 1 1 5.300 3c-1.200.7-1.800 1.400-1.800 2.700M12 18.300v.1"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+  <symbol id="i-up-arrow" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6.500" y="6.500" width="11" height="11" rx="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.500v13l10.500-6.500z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></symbol>
+  <symbol id="i-cam" viewBox="0 0 24 24"><rect x="3" y="6.500" width="12.500" height="11" rx="2.500"/><path d="m15.500 11 5.500-3v8l-5.500-3"/></symbol>
+  <symbol id="i-hand" viewBox="0 0 24 24"><path d="M8 13V6.500a1.500 1.500 0 0 1 3 0V11m0-5.500V5a1.500 1.500 0 0 1 3 0v6m0-4.500a1.500 1.500 0 0 1 3 0V14a6.500 6.500 0 0 1-12.300 2.900L3.500 13.400a1.500 1.500 0 0 1 2.600-1.500L8 14.500"/></symbol>
+  <symbol id="i-flame" viewBox="0 0 24 24"><path d="M12 3c.6 3.600 5.500 5.600 5.500 11a5.500 5.500 0 0 1-11 0c0-2 .9-3.400 2-4.500.3 1.500 1 2.300 2 2.700C10 8.800 10.400 5.500 12 3z" fill="currentColor"/></symbol>
+  <symbol id="i-shot" viewBox="0 0 24 24"><path d="M4 8V5.500A1.500 1.500 0 0 1 5.500 4H8m8 0h2.500A1.500 1.500 0 0 1 20 5.500V8m0 8v2.500a1.500 1.500 0 0 1-1.500 1.500H16m-8 0H5.500A1.500 1.500 0 0 1 4 18.500V16"/><circle cx="12" cy="12" r="3.200"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9.500 4 7.500 20M16.500 4l-2 16M4.500 9h16M3.500 15h16"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M10 4c.9 5 2.600 6.700 7.500 7.500C12.600 12.400 10.900 14 10 19c-.9-5-2.600-6.600-7.500-7.500C7.400 10.700 9.100 9 10 4z" fill="currentColor" stroke="none"/><path d="M18.500 3.500v4m-2-2h4" /></symbol>
+  <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4m4-7v10m4-13v16m4-12v8m4-5v2"/></symbol>
+  <symbol id="i-cursor" viewBox="0 0 24 24"><path d="m9.500 9.500 10 4-4.300 1.700-1.700 4.300z" fill="currentColor"/><path d="M6 15.500A7.500 7.500 0 1 1 15.500 6"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.500 2.500 5 14h6l-1 7.500L19 10h-6z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.800" fill="currentColor"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9.500" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM15.500 9a4 4 0 0 1 0 6m2.500-8.500a7.500 7.500 0 0 1 0 11"/></symbol>
+</svg>
+<script src="audio.js"></script>
+<script src="senses.js"></script>
+<script src="settings.js"></script>
+<script src="setup.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

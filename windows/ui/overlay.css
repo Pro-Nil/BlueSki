@@ -1,0 +1,24 @@
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: transparent; overflow: hidden; pointer-events: none; font: 600 12px/1 "Segoe UI Variable Text", "Segoe UI", sans-serif; }
+body > * { position: absolute; }
+.badge { min-width: 19px; height: 18px; padding: 0 4px; border-radius: 5px; background: #46e1ff; color: #051225; display: grid; place-items: center; box-shadow: 0 1px 4px rgba(0, 0, 0, .5); font-variant-numeric: tabular-nums; }
+.box, .circle { border: 3px solid #46e1ff; box-shadow: 0 0 0 1.5px rgba(4, 20, 45, .55), inset 0 0 0 1.5px rgba(4, 20, 45, .35); border-radius: 8px; animation: in .2s ease-out; }
+.circle { border-radius: 50%; }
+.text { background: rgba(9, 20, 42, .95); color: #f3f7ff; border: 1px solid rgba(111, 214, 255, .6); padding: 7px 10px; border-radius: 9px; max-width: 340px; font-size: 13px; line-height: 1.35; box-shadow: 0 4px 14px rgba(0, 0, 0, .4); }
+.line { height: 3px; background: #46e1ff; transform-origin: 0 50%; box-shadow: 0 0 0 1.5px rgba(4, 20, 45, .45); border-radius: 2px; }
+.ring { width: 34px; height: 34px; margin: -17px 0 0 -17px; border: 3px solid #46e1ff; border-radius: 50%; animation: ring .45s ease-out forwards; }
+@keyframes in { from { opacity: 0; transform: scale(1.06); } }
+@keyframes ring { from { transform: scale(.3); } to { transform: scale(1.25); opacity: 0; } }
+[hidden] { display: none !important; }
+.pin { transform: translate(-50%, -50%); white-space: nowrap; font-size: 14px; }
+#halo { --tint: #6bd6ff; left: 0; top: 0; z-index: 2; transition: transform .22s ease-out; }
+#halo > * { position: absolute; }
+#halo .orb { width: 28px; height: 28px; margin: -14px; border-radius: 50%; border: 1.5px solid var(--tint); background: color-mix(in srgb, var(--tint) 20%, transparent); }
+#halo .wave { width: 34px; height: 34px; margin: -17px; border-radius: 50%; border: 1.5px solid var(--tint); opacity: .55; }
+#halo.working .wave, #halo.done .wave { animation: ring .55s ease-out forwards; }
+#halo svg { width: 14px; height: 20px; fill: #fff; stroke: rgba(10, 14, 22, .9); stroke-width: 1.2; }
+#halo b { left: 20px; top: -11px; height: 22px; padding: 4px 9px; border-radius: 11px; font-size: 11.5px; line-height: 13px; white-space: nowrap; color: #f3f7ff; background: rgba(9, 20, 42, .95); border: 1px solid var(--tint); }
+#halo.left b { left: auto; right: 22px; }
+#halo.thinking { --tint: #9eadff; } #halo.working { --tint: #40ccff; } #halo.hovering { --tint: #ffbd42; } #halo.paused { --tint: #ffa83d; } #halo.done { --tint: #4deb9e; } #halo.error { --tint: #ff6161; }
+@media (prefers-reduced-motion: reduce) { #halo { transition: none; } #halo .wave { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .box, .circle { animation: none; } .ring { animation-timing-function: steps(1, end); } }

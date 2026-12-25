@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Blueski</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="tray">
+<section class="panel">
+  <header><strong id="t-title">Blueski</strong><span class="space"></span><button id="t-stop" class="btn small" hidden>Stop</button></header>
+  <p id="t-sub" class="note-line"></p>
+  <form id="t-ask" class="ask"><input id="t-text" type="text" placeholder="Ask, command or run a routine…" autocomplete="off" spellcheck="false" maxlength="4000" aria-label="Ask Blueski"><button id="t-mic" class="send" type="button" aria-label="Talk" title="Talk"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3"/></svg></button></form>
+  <div id="t-modes" class="tabs" role="group" aria-label="Mode"></div>
+  <p id="t-status" class="status" role="status"></p>
+  <label class="switch"><span>Flying companion</span><input id="t-companion" type="checkbox" role="switch"></label>
+  <label class="switch"><span>Private Session</span><input id="t-private" type="checkbox" role="switch"></label>
+  <div class="inline"><button data-do="open" class="btn small">Open</button><button data-do="demo" class="btn small">Safe demo</button><button data-do="setup" class="btn small">Set up</button></div>
+  <div class="inline"><button id="t-update" class="btn small">Check for updates</button><span class="space"></span><button id="t-quit" class="btn small">Quit</button></div>
+</section>
+<script src="tray.js"></script>
+</body>
+</html>

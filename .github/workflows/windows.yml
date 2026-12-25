@@ -1,0 +1,54 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "V*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Unit tests
+        run: ./windows/build.ps1 -Check
+
+      - name: Build
+        if: ${{ github.ref_type != 'tag' }}
+        run: ./windows/build.ps1
+
+      - name: Build and package a release
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          BLUESKI_UPDATE_PUBLIC_KEY: ${{ vars.BLUESKI_UPDATE_PUBLIC_KEY }}
+          BLUESKI_UPDATE_PRIVKEY: ${{ secrets.BLUESKI_UPDATE_PRIVKEY }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $version = [regex]::Match((Get-Content windows/Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+          $env:BLUESKI_RELEASE_URL = "https://github.com/$env:REPO/releases/download/$env:REF_NAME/Blueski-$version-Windows.zip"
+          ./windows/build.ps1 -Package
+
+      - name: Upload
+        if: ${{ github.ref_type == 'tag' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blueski-windows-release
+          path: |
+            windows/dist/*.zip
+            windows/dist/SHA256SUMS-Windows.txt
+            windows/dist/update-manifest-windows.signed.json

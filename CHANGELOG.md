@@ -2,6 +2,11 @@
 
 All notable releases of **Blueski** are documented in this file.
 
+## [Unreleased]
+
+- **Blueski for Windows:** A new app in `windows/` with the same features as the Mac app: the orb and drawer, push-to-talk and hands-free voice, four modes, routines and app notes, camera and window tracking, sound triggers, live voice, and the same brains except Apple Intelligence. See the [Windows guide](windows/README.md).
+- **MCP server on Windows:** `blueski-mcp` reaches the Windows app over a named pipe that only the signed-in user can open.
+
 ## [V1.1.0]
 
 - **Unleash mode & interactive pause/resume:** One-click Unleash toggle for zero-confirmation workflows, plus voice/text `pause`, read-only Q&A, mid-task steer, and `resume` keeping partially typed progress.

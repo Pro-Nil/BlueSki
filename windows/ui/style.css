@@ -75,7 +75,8 @@ input::placeholder, textarea::placeholder { color: rgba(225, 236, 255, .5); }
 .answer { margin-top: 10px; max-height: 270px; overflow: auto; padding: 12px 14px; border-radius: 14px; background: rgba(0, 0, 0, .24); border: 1px solid var(--line); white-space: pre-wrap; font-size: 13.5px; line-height: 1.5; user-select: text; cursor: text; overflow-wrap: anywhere; }
 .talk { margin-top: 10px; padding: 11px 14px; border-radius: 14px; background: rgba(0, 0, 0, .24); border: 1px solid var(--line); font-size: 13.5px; line-height: 1.5; max-height: 190px; overflow: auto; }
 .heard { color: var(--faint); margin-bottom: 4px; }
-.chips { display: flex; gap: 7px; margin: 12px 0 13px; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 12px 0 13px; }
+.chips .chip { padding: 0 7px; gap: 5px; }
 footer { display: flex; align-items: center; gap: 13px; padding-top: 12px; border-top: 1px solid rgba(255, 255, 255, .07); }
 .flat { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--faint); height: 24px; border-radius: 6px; white-space: nowrap; }
 .flat svg { width: 15px; height: 15px; }

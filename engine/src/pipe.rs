@@ -31,7 +31,12 @@ extern "system" {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateEventW(attrs: *const c_void, manual: i32, initial: i32, name: *const u16) -> *mut c_void;
+    fn CreateEventW(
+        attrs: *const c_void,
+        manual: i32,
+        initial: i32,
+        name: *const u16,
+    ) -> *mut c_void;
     fn ReadFile(h: *mut c_void, buf: *mut u8, n: u32, got: *mut u32, o: *mut Overlapped) -> i32;
     fn WriteFile(h: *mut c_void, buf: *const u8, n: u32, got: *mut u32, o: *mut Overlapped) -> i32;
     fn GetOverlappedResult(h: *mut c_void, o: *mut Overlapped, got: *mut u32, wait: i32) -> i32;
@@ -47,7 +52,10 @@ pub fn name() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let user = String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]).to_lowercase();
-    let safe: String = user.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    let safe: String = user
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
     Ok(format!(r"\\.\pipe\blueski-agent-{safe}"))
 }
 
@@ -63,17 +71,35 @@ impl Pipe {
         let name = name()?;
         let end = Instant::now() + Duration::from_secs(1);
         loop {
-            match OpenOptions::new().read(true).write(true).custom_flags(OVERLAPPED).security_qos_flags(IDENTIFICATION).open(&name) {
-                Err(e) if e.raw_os_error() == Some(BUSY) && Instant::now() < end => std::thread::sleep(Duration::from_millis(30)),
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(OVERLAPPED)
+                .security_qos_flags(IDENTIFICATION)
+                .open(&name)
+            {
+                Err(e) if e.raw_os_error() == Some(BUSY) && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(30))
+                }
                 r => {
                     let second = Duration::from_secs(1);
-                    return r.map(|f| Self { file: Arc::new(f), stop: Arc::default(), read_timeout: second, write_timeout: second });
+                    return r.map(|f| Self {
+                        file: Arc::new(f),
+                        stop: Arc::default(),
+                        read_timeout: second,
+                        write_timeout: second,
+                    });
                 }
             }
         }
     }
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self { file: self.file.clone(), stop: self.stop.clone(), read_timeout: self.read_timeout, write_timeout: self.write_timeout })
+        Ok(Self {
+            file: self.file.clone(),
+            stop: self.stop.clone(),
+            read_timeout: self.read_timeout,
+            write_timeout: self.write_timeout,
+        })
     }
     pub fn set_read_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
         self.read_timeout = t.unwrap_or(Duration::MAX);
@@ -88,14 +114,21 @@ impl Pipe {
         self.stop.store(true, SeqCst);
     }
 
-    fn transfer(&self, limit: Duration, start: impl FnOnce(*mut c_void, *mut Overlapped) -> i32) -> io::Result<usize> {
+    fn transfer(
+        &self,
+        limit: Duration,
+        start: impl FnOnce(*mut c_void, *mut Overlapped) -> i32,
+    ) -> io::Result<usize> {
         let h = self.file.as_raw_handle().cast::<c_void>();
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event.is_null() {
             return Err(io::Error::last_os_error());
         }
         let _close = unsafe { OwnedHandle::from_raw_handle(event.cast()) };
-        let mut o = Overlapped { event: event as usize, ..Default::default() };
+        let mut o = Overlapped {
+            event: event as usize,
+            ..Default::default()
+        };
         let mut got = 0u32;
         let began = Instant::now();
         if start(h, &mut o) == 0 {
@@ -124,7 +157,9 @@ impl Pipe {
 impl Read for Pipe {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (p, n) = (buf.as_mut_ptr(), buf.len().min(1 << 20) as u32);
-        match self.transfer(self.read_timeout, |h, o| unsafe { ReadFile(h, p, n, std::ptr::null_mut(), o) }) {
+        match self.transfer(self.read_timeout, |h, o| unsafe {
+            ReadFile(h, p, n, std::ptr::null_mut(), o)
+        }) {
             // The app closing its end is a normal end of message.
             Err(e) if e.raw_os_error() == Some(109) => Ok(0),
             r => r,
@@ -134,7 +169,9 @@ impl Read for Pipe {
 impl Write for Pipe {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let (p, n) = (buf.as_ptr(), buf.len().min(1 << 20) as u32);
-        self.transfer(self.write_timeout, |h, o| unsafe { WriteFile(h, p, n, std::ptr::null_mut(), o) })
+        self.transfer(self.write_timeout, |h, o| unsafe {
+            WriteFile(h, p, n, std::ptr::null_mut(), o)
+        })
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())

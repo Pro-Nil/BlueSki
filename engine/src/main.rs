@@ -1,11 +1,21 @@
-//! Blueski's local stdio MCP transport. Desktop access stays in the signed Mac app.
+//! Blueski's local stdio MCP transport. Desktop access stays in the Blueski app.
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(windows)]
+mod pipe;
+#[cfg(unix)]
+type Stream = UnixStream;
+#[cfg(windows)]
+type Stream = pipe::Pipe;
 
 const VERSIONS: [&str; 5] = [
     "2026-07-28",
@@ -233,11 +243,30 @@ fn validate(p: &Value) -> Result<Value, &'static str> {
     Ok(json!({"tool":name,"value":value}))
 }
 
+#[cfg(unix)]
 fn path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     let mut p = PathBuf::from(home);
     p.push("Library/Application Support/Blueski/agent.sock");
     Some(p)
+}
+#[cfg(unix)]
+fn connect() -> io::Result<Stream> {
+    path()
+        .ok_or_else(|| io::Error::other("HOME unset"))
+        .and_then(UnixStream::connect)
+}
+#[cfg(windows)]
+fn connect() -> io::Result<Stream> {
+    pipe::Pipe::connect()
+}
+#[cfg(unix)]
+fn cancel(s: &Stream) {
+    let _ = s.shutdown(Shutdown::Both);
+}
+#[cfg(windows)]
+fn cancel(s: &Stream) {
+    s.cancel();
 }
 fn response(id: &Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
@@ -253,7 +282,7 @@ fn emit(v: Value) {
     let _ = writeln!(out, "{v}");
     let _ = out.flush();
 }
-fn forward(mut s: UnixStream, request: Value) -> io::Result<Value> {
+fn forward(mut s: Stream, request: Value) -> io::Result<Value> {
     s.set_read_timeout(Some(Duration::from_secs(52)))?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     writeln!(s, "{request}")?;
@@ -270,7 +299,7 @@ fn forward(mut s: UnixStream, request: Value) -> io::Result<Value> {
         !data["ok"].as_bool().unwrap_or(false),
     ))
 }
-type Active = Arc<Mutex<Option<(Value, UnixStream)>>>;
+type Active = Arc<Mutex<Option<(Value, Stream)>>>;
 fn process(msg: Value, client: &mut String, active: &Active) {
     let id = &msg["id"];
     let method = msg["method"].as_str().unwrap_or("");
@@ -279,7 +308,7 @@ fn process(msg: Value, client: &mut String, active: &Active) {
         let lock = active.lock().unwrap();
         if let Some((request, s)) = &*lock {
             if *request == p["requestId"] {
-                let _ = s.shutdown(Shutdown::Both);
+                cancel(s);
             }
         }
         return;
@@ -332,9 +361,7 @@ fn process(msg: Value, client: &mut String, active: &Active) {
                 .filter(|x| x.is_ascii_alphanumeric() || " .-_".contains(*x))
                 .take(48)
                 .collect::<String>());
-            let stream = path()
-                .ok_or_else(|| io::Error::other("HOME unset"))
-                .and_then(UnixStream::connect);
+            let stream = connect();
             if request["tool"] == "blueski_status" {
                 content(
                     if stream.is_ok() {
@@ -349,11 +376,11 @@ fn process(msg: Value, client: &mut String, active: &Active) {
                 if lock.is_some() {
                     content("A request is already in progress.", true)
                 } else {
-                    let Ok(cancel) = stream.try_clone() else {
+                    let Ok(handle) = stream.try_clone() else {
                         emit(error(id, -32603, "Local transport failed"));
                         return;
                     };
-                    *lock = Some((id.clone(), cancel));
+                    *lock = Some((id.clone(), handle));
                     drop(lock);
                     let id = id.clone();
                     let state = active.clone();

@@ -21,4 +21,4 @@ body:
     id: safety
     attributes:
       label: Privacy / safety considerations (optional)
-      description: Does this require any new macOS permission or external network traffic?
+      description: Does this require any new macOS or Windows permission or external network traffic?

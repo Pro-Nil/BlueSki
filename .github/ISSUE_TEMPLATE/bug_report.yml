@@ -27,8 +27,8 @@ body:
   - type: input
     id: environment
     attributes:
-      label: macOS version, chip, and Blueski build
-      placeholder: "e.g., macOS 15.4, Apple M3, Blueski 2.7.0 (build 46)"
+      label: System version, chip, and Blueski version
+      placeholder: "e.g., macOS 15.4, Apple M3, Blueski 1.1.0 or Windows 11 24H2, Blueski 1.1.0"
     validations:
       required: true
   - type: dropdown

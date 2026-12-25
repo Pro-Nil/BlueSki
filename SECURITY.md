@@ -2,6 +2,8 @@
 
 Blueski controls macOS apps using Accessibility, Screen Recording, Microphone, and Camera permissions that you explicitly grant in System Settings. Treat it with the same care as any desktop automation tool.
 
+This page describes the Mac app. [Blueski for Windows](#blueski-for-windows) follows the same rules, and its differences are listed at the end.
+
 ## Reporting a Vulnerability
 
 Please report security issues privately using [GitHub Security Advisories](https://github.com/gvbytes/BlueSki/security/advisories/new) instead of opening a public issue. We aim to acknowledge reports within 72 hours and coordinate fixes prior to disclosure. Never include API keys, private recordings, personal screenshots, or local transcripts in public issues.
@@ -45,3 +47,25 @@ Local files include the following items under `~/Library/Application Support/Blu
 - `stt/` — optional Local MLX Whisper virtual environment (`0700`) created only if you run `scripts/setup-stt.sh`.
 - `signing-keychain.pass` & `~/Library/Keychains/blueski-signing.keychain-db` — optional isolated local code-signing keychain created by `scripts/local-identity.sh` for source builds (auto-locks after 5 minutes; removable anytime without touching your login keychain).
 - `~/Library/Logs/Blueski/timings.jsonl` — local latency telemetry (numbers & build tags only, no prompts or screen text).
+
+## Blueski for Windows
+
+Windows does not ask before a desktop app reads other windows or sends input, so Blueski has that access as soon as you start it. Windows does have switches for the microphone and camera, in **Settings → Privacy & security**. An ordinary program cannot control apps that run as administrator, or the sign-in and permission screens.
+
+- **Emergency stop, takeover and approvals** work as on the Mac: `Esc` twice, moving the mouse or typing, and a confirmation card with a picture of the target that cancels itself.
+- **Keyboard watching:** a system-wide keyboard hook notices the talk key, `Esc` and takeover. It compares key codes only. Keys are never stored or sent.
+- **Passwords:** password fields are never typed into or read, and no picture is kept while one has focus.
+- **Excluded apps:** right-click **Vision** to leave an app out. On Windows this covers the whole window, including control names. Password managers are always left out. Unleash turns this off.
+- **Files:** file tools stay inside your profile folder and refuse links, hidden items, `AppData` and special device names. Files that would run a program are not opened.
+- **API keys** are kept in Windows Credential Manager and are never given to the interface.
+- **MCP requests** are off until you turn them on in **Settings → Automation**. They arrive over a named pipe that only your Windows account can open, and that refuses connections from other computers. Each request still needs your approval.
+- **Unleash** removes these confirmations and most limits. It stays on until you turn it off.
+
+**What leaves your PC:** the table above applies, with these differences. Whisper runs on the PC. If you choose Windows speech instead, your voice goes to Microsoft. Camera tracking and sound triggers use MediaPipe and YAMNet on the PC. Building the app downloads the MediaPipe files, and the app downloads a speech model when you ask it to. Both are checked against fixed checksums.
+
+**Local files** are in `%LOCALAPPDATA%\Blueski`:
+
+- `settings.json`: your settings, without API keys.
+- `reflexes.json`, `app-notes.json`, `routines.json` and `sound-triggers.json`: what you saved or Blueski learned.
+- `timings.jsonl`: how long tasks took. It holds no prompts or screen text.
+- `models`, `webview` and `workspace`: the speech model, the interface's own data, and temporary files for the AI tools.
